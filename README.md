@@ -20,12 +20,14 @@ Built and tuned on an **Apple M2 with 8 GB** of unified memory — the constrain
 
 - **Two dictation modes.** *Batch* transcribes the whole take at once and pastes it — the cleanest result for a long, considered thought. *Streaming* types each sentence into the field while you keep talking, cutting audio on natural pauses (never mid-word) and transcribing sentence-by-sentence through a single serialized worker, so word order holds and whisper is never run concurrently. Choose in **Settings → Dictation**. → [Streaming dictation](#streaming-dictation)
 - **Focus-aware safety.** Streaming watches where the keyboard focus actually is. Switch to another text field and it follows you there. Switch somewhere with no field at all — Spotlight, the desktop — and it refuses to type blind: the rest of the take is collected and handed to your clipboard in one piece when you stop, so nothing lands in the wrong window.
-- **Status pill.** A small floating overlay near the menu-bar icon shows the live state — listening, recognizing, buffering — so you can tell it's working even when your dictation key is a silent one with no LED.
+- **Live pill.** A small floating overlay shows the live state and the words as they are recognized. It has its own **Stop** (clickable, not only the hotkey), expands to show the whole take, and **Paste again** sends the text back to the app you were typing in. Stopping is also in the menu-bar menu.
+- **Sound cues.** A short, quiet tone when dictation starts and ends (and a softer one on cancel), plus separate start/stop tones for meeting recording. Each can be switched off in **Settings**, with a Quiet/Normal level. The start tone is never picked up into the take.
+- **Whisper mode (optional).** For dictating quietly — late at night or next to someone. Quiet speech is brought up to a normal level before recognition, with a limiter so it never clips. Off by default.
 - **19 output languages.** `Ctrl+Option+U` (🇺🇦) · `R` (💩) · `E` (🌐 → English from *any* spoken language), with 17 more in the **🌍 Languages** submenu. The menu-bar flag shows what's active. Every shortcut — dictation toggle, languages, profile sets — is reassignable live in **Settings → Hotkeys**, no relaunch.
 
 **Accuracy**
 
-- **Speech profiles.** Per-language priming sentences that bias Whisper toward *your* vocabulary — tool names, jargon, slang, proper nouns — so it stops mangling them. The composed prompt is capped to a token budget with a live meter. A built-in **Copy AI prompt** hands any chat model a meta-prompt that returns importable profile JSON; pasting it back tolerates smart quotes and trailing commas. → [docs/speech-profiles.md](docs/speech-profiles.md)
+- **Speech profiles.** All profiles live on one page; each one is mainly a sentence about *what you dictate*, plus an optional list of words to keep spelled exactly. Everything else is tucked under **More**. Per-language priming sentences that bias Whisper toward *your* vocabulary — tool names, jargon, slang, proper nouns — so it stops mangling them. The composed prompt is capped to a token budget with a live meter. A built-in **Copy AI prompt** hands any chat model a meta-prompt that returns importable profile JSON; pasting it back tolerates smart quotes and trailing commas. → [docs/speech-profiles.md](docs/speech-profiles.md)
 - **Profile sets.** Bundle several profiles into a named set and arm the whole set with one key (`Ctrl+Option+<digit>`). Settings shows which set is live and drops that mark the moment you hand-edit a toggle.
 - **VAD instead of word filters.** The server runs Silero VAD, so silence never reaches the model and Whisper stops inventing subtitle-credit junk on quiet input. Because the hallucination problem is solved upstream of the model, Pysar does **no content-based filtering** — real words are never silently dropped. Paired with `--split-on-word` and `--suppress-nst`.
 
@@ -67,6 +69,8 @@ make all            # setup + app, if cmake/git/python/ffmpeg are already presen
 ```
 
 `make setup` (venv + whisper.cpp + ~550 MB speech model + Silero VAD) and `make app` (build `Pysar.app` + the `pysar` alias) can be run separately.
+
+**First run.** Pysar opens a short welcome by itself: what it does, the two permissions dictation needs (Microphone and Accessibility; Screen & System Audio Recording is only for meetings), then your dictation key and a place to try it. No Terminal needed after the install.
 
 ### Updating
 

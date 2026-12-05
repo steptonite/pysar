@@ -60,8 +60,25 @@ def _resolve_device(name: str | None):
     return None  # not found → default device
 
 
+WHISPER_ABS_MIN = 0.0015   # segmenter floor in whisper mode (default 0.003)
+WHISPER_MAX_GAIN = 16.0    # +24 dB cap: a pure noise bed must not become speech
+
+
+def whisper_boost(data: np.ndarray) -> np.ndarray:
+    """Whisper mode only: RMS-normalize to about -22 dBFS (cap +24 dB), then a soft
+    tanh compressor so a cough/breath peak cannot dominate. Measured 05.12.2026 on a
+    real whispered take: turbo returned 29 words from the boosted clip vs 1 from the
+    peak-normalized (x4 max) one with Silero VAD on."""
+    rms = float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
+    if rms < 1e-6:
+        return data
+    g = min(0.08 / rms, WHISPER_MAX_GAIN / 3.0)  # tanh(3x) adds ~x3 for small x: total <= cap
+    y = np.tanh(data * g * 3.0) / np.tanh(3.0) * 0.95
+    return y.astype(np.float32)
+
+
 def pcm_to_wav(
-    float32_bytes: bytes, rate: int = SAMPLE_RATE, normalize: bool = True
+    float32_bytes: bytes, rate: int = SAMPLE_RATE, normalize: bool = True, whisper: bool = False
 ) -> bytes | None:
     """Wrap raw mono float32 PCM as a 16-bit WAV (in memory) at `rate`.
 
@@ -82,7 +99,9 @@ def pcm_to_wav(
 
     if normalize:
         peak = float(np.max(np.abs(data)))
-        if peak > 1e-3:
+        if whisper and peak > 1e-3:
+            data = whisper_boost(data)
+        elif peak > 1e-3:
             # ≤ +12 dB. Higher gain (was +18) over-amplifies a quiet/short segment's
             # room tone until turbo hallucinates words out of the noise; +12 lifts the
             # hot-and-low Air mic enough without blowing up the noise bed.
@@ -114,6 +133,11 @@ class AudioRecorder:
         # alongside the 16 kHz stream that whisper eats. Off ⇒ not one extra byte
         # is retained, so the privacy default ("audio lives in RAM") is unchanged.
         self._dataset = bool(dataset)
+        # Seconds (from mic open) whose audio is replaced by silence — hides the
+        # start cue from whisper, the segmenter and the dataset copy.
+        self.head_mute_sec = 0.0
+        # "Whisper mode" (default off): lower segmenter floor + stronger boost.
+        self.whisper_mode = False
         self._raw_frames: list[bytes] = []
         self._downsampler = Downsampler()
         # The rate the mic actually opened at — 48 kHz normally, SAMPLE_RATE if
@@ -177,6 +201,7 @@ class AudioRecorder:
                 silence_margin=SILENCE_MARGIN,
                 soft_seg_sec=SOFT_SEG_SEC,
                 micro_pause_sec=MICRO_PAUSE_SEC,
+                abs_min=WHISPER_ABS_MIN if self.whisper_mode else None,
             )
             if on_segment is not None
             else None
@@ -199,7 +224,7 @@ class AudioRecorder:
             with contextlib.suppress(Exception):
                 tail = self._segmenter.flush()
                 if tail:
-                    seg_wav = pcm_to_wav(tail)
+                    seg_wav = pcm_to_wav(tail, whisper=self.whisper_mode)
                     if seg_wav:
                         self._on_segment(seg_wav)
 
@@ -279,11 +304,14 @@ class AudioRecorder:
             return
 
         read_size = CAPTURE_CHUNK_SIZE if self._rate == CAPTURE_RATE else CHUNK_SIZE
+        mute_until = time.monotonic() + max(0.0, float(self.head_mute_sec))
         try:
             while not self._stop_event.is_set():
                 chunk, _ = stream.read(read_size)
                 if chunk is None or chunk.size == 0:
                     continue
+                if time.monotonic() < mute_until:
+                    chunk = np.zeros_like(chunk)
                 mono = np.mean(chunk, axis=1)  # (frames, channels) → (frames,), stays float32
                 self._level = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
                 # The dataset copy is taken here, before anything touches the
@@ -299,7 +327,7 @@ class AudioRecorder:
                     seg = self._segmenter.feed(mono)
                     if seg is not None and self._on_segment is not None:
                         with contextlib.suppress(Exception):
-                            seg_wav = pcm_to_wav(seg)
+                            seg_wav = pcm_to_wav(seg, whisper=self.whisper_mode)
                             if seg_wav:
                                 self._on_segment(seg_wav)
         except Exception as e:
@@ -312,4 +340,4 @@ class AudioRecorder:
     def _to_wav(self) -> bytes | None:
         if not self._frames:
             return None
-        return pcm_to_wav(b"".join(self._frames))
+        return pcm_to_wav(b"".join(self._frames), whisper=self.whisper_mode)

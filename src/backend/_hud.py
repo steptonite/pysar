@@ -44,7 +44,7 @@ from AppKit import (
 from Foundation import NSMakeRect
 
 from ..pill_click import Gesture
-from ..pill import CLICKABLE_STATES, PillState, level_to_height, pill_model
+from ..pill import CLICKABLE_STATES, PillState, level_to_height, pill_model, scroll_offset
 
 _NONACTIVATING_PANEL = 1 << 7
 _BACKING_BUFFERED = 2
@@ -174,7 +174,7 @@ def _flag_image(code: str, color):
             src.drawInRect_fromRect_operation_fraction_(
                 ((0, 0), (18, 18)), ((0, 0), src.size()), 2, 1.0  # SourceOver
             )
-            # 04.12: кольорові прапори v4 (Льоші сподобались), без тонування в моно.
+            # 04.12: кольорові прапори v4 (автора сподобались), без тонування в моно.
             img.unlockFocus()
     _flag_cache[key] = img
     return img
@@ -219,7 +219,7 @@ class _Paint:
             return self._text_w(e[2], 12, True) + 22
         if k == "ring":
             return 26.0
-        if k == "close":
+        if k in ("close", "expand"):
             return 22.0
         if k == "fly":
             return -_GAP  # zero-footprint: swallows its own gap
@@ -236,6 +236,8 @@ class _Paint:
             return 6.0
         if row and row[0][0] == "live":
             return 16.0 * int(row[0][2]) + 2.0
+        if row and row[0][0] == "full":
+            return float(row[0][2])
         if any(e[0] == "stack" for e in row):
             return 36.0
         return _ROW_H
@@ -263,13 +265,13 @@ class _Paint:
 
     def _draw_row(self, row, x0, y0, avail, h, pal):
         fixed = sum(self._elem_w(e) for e in row) + _GAP * (len(row) - 1)
-        flex = [e for e in row if e[0] in ("spacer", "preview", "progress", "live")]
+        flex = [e for e in row if e[0] in ("spacer", "preview", "progress", "live", "full")]
         extra = max(0.0, avail - fixed)
         share = extra / len(flex) if flex else 0.0
         x, cy = x0, y0 + h / 2
         for e in row:
             k = e[0]
-            w = self._elem_w(e) + (share if k in ("spacer", "preview", "progress", "live") else 0.0)
+            w = self._elem_w(e) + (share if k in ("spacer", "preview", "progress", "live", "full") else 0.0)
             if k == "icon":
                 self._icon(e[1], e[2], x + 1, cy, pal)
             elif k == "bars":
@@ -280,11 +282,17 @@ class _Paint:
                     img.drawInRect_fromRect_operation_fraction_respectFlipped_hints_(
                         NSMakeRect(x, cy - 9, 18, 18), ((0, 0), img.size()), 2, 0.9, True, None
                     )
+                    # thin ring: a light flag must not melt into the light card (05.12.2026)
+                    ring = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(x + 0.5, cy - 8.5, 17, 17))
+                    ring.setLineWidth_(1.0)
+                    pal["text"].colorWithAlphaComponent_(0.28).setStroke()
+                    ring.stroke()
             elif k == "timer":
                 self._draw_text(e[1], x, cy, 14, pal["text"], True)
             elif k == "esc":
                 self._round(x, cy - 10, w, 20, 5, pal["btn"])
-                self._draw_text("esc", x + 7, cy, 11, pal["mut"], True)
+                self._draw_text("esc", x + (w - self._text_w("esc", 11, True)) / 2, cy, 11, pal["mut"], True)
+                self._hits.append(((x, cy - 10, w, 20), "cancel"))
             elif k == "stack":
                 if e[2]:
                     self._draw_text(e[1], x, cy - 9, 14, pal["text"], True, maxw=w + 80)
@@ -298,7 +306,7 @@ class _Paint:
                 NSBezierPath.fillRect_(NSMakeRect(x, cy - 9, 1, 18))
             elif k == "kbd":
                 self._round(x, cy - 10, w, 20, 5, pal["btn"])
-                self._draw_text(e[1], x + 7, cy, 11, pal["mut"], True)
+                self._draw_text(e[1], x + (w - self._text_w(e[1], 11, True)) / 2, cy, 11, pal["mut"], True)
             elif k == "button":
                 self._button(e[1], e[2], e[3], x, cy, w, pal)
             elif k == "ring":
@@ -311,6 +319,10 @@ class _Paint:
                 self._live(e[1], int(e[2]), x, y0, w, h, pal)
             elif k == "close":
                 self._close_btn(x, cy, pal)
+            elif k == "expand":
+                self._expand_btn(bool(e[1]), x, cy, pal)
+            elif k == "full":
+                self._full(e[1], x, y0, w, h, pal)
             elif k == "fly":
                 self._fly(e[1], x, cy, pal)
             x += w + _GAP
@@ -337,6 +349,7 @@ class _Paint:
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 NSMakeRect(cx - 5, cy - 5, 10, 10), 2, 2
             ).fill()
+            self._hits.append(((x, cy - d / 2, d, d), "stop"))  # the red button really stops
             return
         if glyph == "check":
             f = max(0.0, min(1.0, self._anim_get("check", 1.0)))
@@ -468,6 +481,43 @@ class _Paint:
         p.stroke()
         self._hits.append(((x, cy - d / 2, d, d), "close"))
 
+    def _expand_btn(self, expanded, x, cy, pal):
+        d = 22.0
+        self._round(x, cy - d / 2, d, d, d / 2, pal["btn"])
+        pal["mut"].setStroke()
+        p = NSBezierPath.bezierPath()
+        p.setLineWidth_(1.6)
+        p.setLineCapStyle_(1)
+        p.setLineJoinStyle_(1)
+        cx, k = x + d / 2, (-1.0 if expanded else 1.0)  # chevron down = expand, up = collapse
+        p.moveToPoint_((cx - 4, cy - 2 * k))
+        p.lineToPoint_((cx, cy + 2 * k))
+        p.lineToPoint_((cx + 4, cy - 2 * k))
+        p.stroke()
+        self._hits.append(((x, cy - d / 2, d, d), "expand"))
+
+    def _full(self, text, x, y0, w, h, pal):
+        """The whole running text in a fixed box; wheel-scrollable, sticks to the newest line."""
+        from AppKit import NSGraphicsContext, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSString
+
+        ps = NSMutableParagraphStyle.alloc().init()
+        ps.setLineBreakMode_(0)
+        attrs = {NSFontAttributeName: self._font(13), NSForegroundColorAttributeName: pal["text"],
+                 NSParagraphStyleAttributeName: ps}
+        s = NSString.stringWithString_(text)
+        total = float(s.boundingRectWithSize_options_attributes_((w - 8, 1e6), 1, attrs).size.height) + 4
+        maxoff = max(0.0, total - h)
+        off = maxoff if getattr(self, "_stick", True) else min(getattr(self, "_scroll", 0.0), maxoff)
+        self._maxoff = maxoff
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath.clipRect_(NSMakeRect(x, y0, w, h))
+        s.drawInRect_withAttributes_(NSMakeRect(x, y0 - off, w - 8, total), attrs)
+        NSGraphicsContext.restoreGraphicsState()
+        if maxoff > 0:  # thin scroll indicator
+            th = max(18.0, h * h / total)
+            ty = y0 + (h - th) * (off / maxoff)
+            self._round(x + w - 3, ty, 3, th, 1.5, pal["flat"])
+
     def _fly(self, text, x, cy, pal):
         """Insert animation: the text flies left into the check mark, shrinking."""
         f = self._anim_get("fly", 1.0)
@@ -547,6 +597,7 @@ class PillView(NSView, _Paint):
         self._dragged = False
         self._standalone = False  # draw our own capsule background (screenshots)
         self._radius = 22.0
+        self._scroll, self._stick, self._maxoff = 0.0, True, 0.0
         self._anim = None  # live animation values from StatusHUD's tick (None = static)
         return self
 
@@ -607,6 +658,16 @@ class PillView(NSView, _Paint):
             pass
         self._dragged = False
 
+    def scrollWheel_(self, event):
+        mo = getattr(self, "_maxoff", 0.0)
+        if mo <= 0:
+            return
+        k = 1.0 if event.hasPreciseScrollingDeltas() else 8.0
+        cur = mo if self._stick else self._scroll
+        new = scroll_offset(cur, float(event.scrollingDeltaY()) * k, mo)
+        self._scroll, self._stick = new, new >= mo - 1.0
+        self.setNeedsDisplay_(True)
+
     def setModel_dark_(self, model, dark):
         self._model, self._dark = model, bool(dark)
         self._radius = _PILL_H / 2 if model["layout"] == "pill" else 18.0
@@ -649,6 +710,32 @@ class PillView(NSView, _Paint):
                 self._draw_row(row, _CARD_PAD, y, b.size.width - 2 * _CARD_PAD, rh, pal)
                 y += rh + _GAP
 
+
+
+_mask_cache: dict = {}
+
+
+def _mask_image(radius: float):
+    """Stretchable rounded-rect mask for NSVisualEffectView.maskImage: the only
+    reliable way to clip the blur material (layer.cornerRadius alone left the
+    square corners visible when the text card appeared, 05.12.2026)."""
+    key = round(float(radius) * 2) / 2
+    img = _mask_cache.get(key)
+    if img is None:
+        from AppKit import NSImage
+
+        side = 2 * key + 2
+
+        def _draw(rect):
+            NSColor.blackColor().set()
+            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(rect, key, key).fill()
+            return True
+
+        img = NSImage.imageWithSize_flipped_drawingHandler_((side, side), False, _draw)
+        img.setCapInsets_((key + 1, key + 1, key + 1, key + 1))
+        img.setResizingMode_(1)  # stretch the middle, keep the corners
+        _mask_cache[key] = img
+    return img
 
 
 def _pos_file():
@@ -735,6 +822,9 @@ class StatusHUD:
         self._last_set = None
         self._bar_s = [0.0] * _BAR_N
         self._ring_ref = None  # (fraction, monotonic time)
+        self._expanded = False  # whole-text view of the listening card
+        self._theme_last = "auto"
+        self._radius_set = None
 
     def set_action_handler(self, fn) -> None:
         self._on_action = fn
@@ -766,7 +856,27 @@ class StatusHUD:
         panel.setContentView_(effect)
         self._panel, self._effect, self._view = panel, effect, view
 
+    def _set_radius(self, radius: float) -> None:
+        """Round the blur material AND the layer: no square corners behind the capsule."""
+        if self._effect is None or radius == self._radius_set:
+            return
+        self._radius_set = radius
+        with contextlib.suppress(Exception):
+            self._effect.setMaskImage_(_mask_image(radius))
+        if self._effect.layer() is not None:
+            self._effect.layer().setCornerRadius_(radius)
+            self._effect.layer().setMasksToBounds_(True)
+        with contextlib.suppress(Exception):
+            self._panel.invalidateShadow()
+
     def _dispatch(self, action: str) -> None:
+        if action == "expand":  # pure view state: toggle here, on the main thread
+            self._expanded = not self._expanded
+            with contextlib.suppress(Exception):
+                self._view._scroll, self._view._stick = 0.0, True
+                if self._state is not None:
+                    self._render(self._state, self._ctx.get("ui_lang", "uk"), self._theme_last)
+            return
         if self._on_action:
             threading.Thread(target=self._on_action, args=(action,), daemon=True).start()
 
@@ -913,14 +1023,14 @@ class StatusHUD:
         self._ctx["ui_lang"] = ui_lang
         ctx = {**self._call, **self._ctx}
         ctx["levels"] = list(self._levels)
+        ctx["expanded"] = self._expanded
+        self._theme_last = theme
         model = pill_model(st, ui_lang, **ctx)
         dark = self._apply_theme(theme)
         self._view.setModel_dark_(model, dark)
         w, h = self._view.fittingSize_(model)
         radius = h / 2.0 if model["layout"] == "pill" else 18.0
-        if self._effect.layer() is not None:
-            self._effect.layer().setCornerRadius_(radius)
-            self._effect.layer().setMasksToBounds_(True)
+        self._set_radius(radius)
         self._reposition(w, h)
 
     # ── animation ────────────────────────────────────────────────────────────
@@ -1001,8 +1111,8 @@ class StatusHUD:
                 x, y, w, h = base
                 base = (x + w * (1 - k) / 2, y + h * (1 - k) / 2, w * k, h * k)
             self._apply_frame(base)
-            if radius is not None and self._effect.layer() is not None:
-                self._effect.layer().setCornerRadius_(radius)
+            if radius is not None:
+                self._set_radius(round(radius * 2) / 2)
         # alpha of the panel (appear) and of the content (state crossfade)
         if self._appear_t0 is not None:
             ua = (now - self._appear_t0) / (_APPEAR_S * 0.6)
@@ -1047,6 +1157,7 @@ class StatusHUD:
             self._call = {}
             self._ring_ref = None
             self._fa = None
+            self._expanded = False
             if self._panel is None:
                 return
             self._view.setAlphaValue_(1.0)

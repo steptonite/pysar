@@ -170,6 +170,17 @@ def _main_async(fn) -> None:
         _safe()
 
 
+
+def _glass_effect_class():
+    """NSGlassEffectView (macOS 26+) or None → the caller falls back to the masked
+    NSVisualEffectView blur."""
+    try:
+        import objc
+
+        return objc.lookUpClass("NSGlassEffectView")
+    except Exception:
+        return None
+
 class TranscriptWindow:
     """NSPanel + NSTextView. ``show()`` / ``hide()`` / ``append()`` / ``clear()`` —
     all are safe to call from any thread (UI work is marshalled to the main queue)."""
@@ -1514,7 +1525,7 @@ class TranscriptWindow:
     def _apply_radius(self, r: float) -> None:
         """One place that sets the corner radius on EVERY layer that paints a corner
         (glass, content mask, tint underlay) — a layer left at the old radius shows
-        up as a square corner under the rounded one (Льоша: «прямокутні кути»)."""
+        up as a square corner under the rounded one (автор: «прямокутні кути»)."""
         with contextlib.suppress(Exception):
             glass = self._glass
             if glass is not None and hasattr(glass, "setCornerRadius_"):
@@ -1676,7 +1687,7 @@ class TranscriptWindow:
         if path and cb is not None:
             try:
                 cb(str(path))
-                self._dismiss()  # текст уже в Історії — плашка зайва (Льоша 05.12)
+                self._dismiss()  # текст уже в Історії — плашка зайва (автор 05.12)
                 return
             except Exception as e:
                 print(f"⚠️ open_text callback failed: {e}")
@@ -1925,10 +1936,11 @@ class TranscriptWindow:
         # perfectly crisp — the transparency slider thins a separate tint underlay
         # (self._fill) rather than the whole window, so lowering it no longer fades
         # the text. Pre-Tahoe falls back to the masked NSVisualEffectView blur.
-        # 05.12.2026: Льоша — «скло несправжне». NSGlassEffectView + майже непрозора
-        # підкладка (0.92) читались як розмита картинка. Тепер — справжній
-        # NSVisualEffectView (popover, behindWindow, active) і ледь помітна тінт-підкладка.
-        glass_cls = None
+        # 05.12.2026: автор — «скло несправжне», коли NSGlassEffectView + майже
+        # непрозора підкладка (0.92) читались як розмита картинка; і ж — «над реальним
+        # LiquidGlass не попрацювали». Тепер: справжнє скло + тонка тінт-підкладка
+        # (макс. 0.42, повзунок її витончує); без NSGlassEffectView — NSVisualEffectView.
+        glass_cls = _glass_effect_class()
 
         if glass_cls is not None:
             glass = glass_cls.alloc().initWithFrame_(frame)

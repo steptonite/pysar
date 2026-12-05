@@ -154,6 +154,11 @@ def resolve_kind(dictation: TrayState, meeting_mode: str) -> TrayState:
     return dictation
 
 
+def can_stop_dictation(st: TrayState) -> bool:
+    """A dictation take is open (also while the mic is silent): «Stop dictation» is offered."""
+    return st.kind is TrayKind.RECORDING or (st.kind is TrayKind.ERROR and st.code == ERR_SILENT)
+
+
 # ── Page data ────────────────────────────────────────────────────────────────
 def clock(ts: float) -> str:
     """HH:MM of the local time."""
@@ -214,6 +219,7 @@ def build_snapshot(inp: SnapshotInputs) -> dict:
             "dot": st.dot(),
             "action": ERR_ACTION.get(st.code, "") if st.kind is TrayKind.ERROR else "",
             "elapsed": elapsed,
+            "canStop": can_stop_dictation(inp.state),
         },
         "meeting": {
             "mode": inp.meeting_mode,

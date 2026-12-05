@@ -34,8 +34,10 @@ def test_compact_sidebar_clears_traffic_lights():
 
 
 def test_profile_editor_is_separate_canvas_with_collapsed_more():
+    # 05.12.2026 автор: усі профілі — однією підсторінкою (#profpage), редагування
+    # розгортає рядок на місці; додаткове — під згорнутим «Ще» (pc-adv).
     t = sw._TEMPLATE
-    assert 'id="pcanvas"' in t and "pc-adv" in t
+    assert 'id="profpage"' in t and "pc-adv" in t
     assert "adv.open = true" in t  # відкривається лише коли там вже є дані
     assert "Auto (general)" not in t
 

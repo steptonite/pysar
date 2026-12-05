@@ -50,7 +50,7 @@ class PillState(str, Enum):
 
 # States where the user can click something (buttons) — the panel takes mouse
 # events there, still without ever becoming key.
-CLICKABLE_STATES = frozenset({PillState.CLIPBOARD, PillState.TEXTCARD, PillState.CANCELLED, PillState.MIC_SILENT})
+CLICKABLE_STATES = frozenset({PillState.LISTENING, PillState.CLIPBOARD, PillState.TEXTCARD, PillState.CANCELLED, PillState.MIC_SILENT})
 # States in which Esc cancels the take (the pill is "alive" and a take exists).
 ESC_STATES = frozenset({PillState.LISTENING, PillState.RECOGNIZING, PillState.MIC_SILENT})
 
@@ -243,6 +243,30 @@ def classify_focus(bundle_id: str | None, is_self: bool, role: str | None, writa
     return "unknown"
 
 
+FULL_TEXT_H = 140.0  # height of the expanded text area (scrolls inside)
+
+
+def scroll_offset(cur: float, delta: float, maxoff: float) -> float:
+    """New scroll offset (0..maxoff) after a wheel `delta` (positive = content moves down)."""
+    if maxoff <= 0:
+        return 0.0
+    return max(0.0, min(maxoff, cur - delta))
+
+
+def pick_paste_target(cur: dict, cur_is_self: bool, remembered, rebuild):
+    """Target for "paste again". When the click came through our own UI the frontmost
+    app is Pysar itself and every paste is judged "not a text field" (05.12.2026:
+    «Вставити ще раз» ніде нічого не вставляє). Then go back to the last EXTERNAL
+    app seen at capture time; `rebuild(app)` -> target dict | None."""
+    if not cur_is_self or remembered is None:
+        return cur
+    try:
+        back = rebuild(remembered)
+    except Exception:  # noqa: BLE001
+        back = None
+    return back or cur
+
+
 def autostop_due(started: float, now: float, minutes: float) -> bool:
     return minutes > 0 and (now - started) >= minutes * 60.0
 
@@ -289,6 +313,12 @@ def pill_model(state, lang: str = "uk", **ctx) -> dict:
         ]
         live = live_tail(ctx.get("live", ""))
         if live:  # streaming: the words so far, under the bars
+            expanded = bool(ctx.get("expanded"))
+            # card: expand toggle + esc pushed to the right edge, one centred row
+            head = head[:-1] + [("spacer",), ("expand", expanded), ("esc",)]
+            if expanded:  # whole text, fixed height, scrolls (05.12.2026)
+                full = " ".join((ctx.get("live") or "").split())
+                return {"layout": "card", "width": 440.0, "rows": [head, [("full", full, FULL_TEXT_H)]]}
             return {"layout": "card", "width": 340.0, "rows": [head, [("live", live, 2)]]}
         return {"layout": "pill", "width": None, "rows": [head]}
     if st is PillState.MIC_SILENT:

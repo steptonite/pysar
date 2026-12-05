@@ -194,11 +194,13 @@ function main(){
  if(k==='error'){
   const sub=st.code==='other'?'':T('sub.'+st.code);
   const act=st.action?`<button class="btn p big" data-a="${esc(st.action)}" data-id="fix">${esc(T('act.'+st.action))}</button><div style="height:8px"></div>`:'';
-  return `${sub?`<div class="sub">${esc(sub)}</div>`:''}${act}${lastCard(true)}`;
+  const stop2=st.canStop?`<button class="btn r big" data-a="stop_dictation" data-id="stopd">${esc(T('stopDictation'))}</button><div style="height:8px"></div>`:'';
+  return `${sub?`<div class="sub">${esc(sub)}</div>`:''}${act}${stop2}${lastCard(true)}`;
  }
  if(k==='ready')return `${lastCard(false)}${meetBtn()}`;
  // диктовка триває: останній текст стисло, зустріч доступна
- return `${lastCard(true)}${meetBtn()}`;
+ const stop=st.canStop?`<button class="btn r big" data-a="stop_dictation" data-id="stopd">${esc(T('stopDictation'))}</button><div style="height:8px"></div>`:'';
+ return `${stop}${lastCard(true)}${meetBtn()}`;
 }
 function langRow(){
  const L=S.lang,cur=L.cur;

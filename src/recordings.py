@@ -69,6 +69,13 @@ DEFAULTS = {
     # Dictation mode: "batch" transcribes the whole clip once at the end (default,
     # highest quality); "streaming" cuts on pauses and types each sentence live.
     "dictation_mode": "batch",
+    # Quiet cue sounds at dictation start / end / cancel; volume "quiet"|"normal".
+    "sound_cues": True,
+    "sound_cues_volume": "normal",
+    # Same cues around a meeting capture (own, quieter sounds); played outside the capture window.
+    "sound_cues_meeting": True,
+    # Whisper mode for dictation: lower segmenter floor + stronger boost. Off by default.
+    "whisper_mode": False,
     # Profile sets: named bundles of profile names, each activated all-at-once by
     # ⌃⌥<digit> (digit = 1-based index). Empty until the user creates one.
     "profile_sets": [],
@@ -345,6 +352,11 @@ def load_settings() -> dict:
             merged["ui_theme"] = DEFAULTS["ui_theme"]
         if merged["ui_lang"] not in UI_LANGS:
             merged["ui_lang"] = DEFAULTS["ui_lang"]
+        if merged["sound_cues_volume"] not in ("quiet", "normal"):
+            merged["sound_cues_volume"] = DEFAULTS["sound_cues_volume"]
+        merged["sound_cues"] = bool(merged["sound_cues"])
+        merged["sound_cues_meeting"] = bool(merged["sound_cues_meeting"])
+        merged["whisper_mode"] = bool(merged["whisper_mode"])
         if merged["dictation_mode"] not in ("batch", "streaming"):
             merged["dictation_mode"] = DEFAULTS["dictation_mode"]
         # 🔴 12.09.2026. Разовий перехід: розділення спікерів стало дефолтом, і
@@ -355,7 +367,7 @@ def load_settings() -> dict:
             merged["diar_on_migrated"] = True
         # 🔴 13.09.2026. VPIO забирав системний мік у режим обробки голосу: у
         # Telegram/Zoom людину переставало бути чути, а чужий звук ставав тихим
-        # (у Льоші й у Каті). Тож AEC вимкнено і в тих, у кого в файлі вже лежить true.
+        # (у автора й у Каті). Тож AEC вимкнено і в тих, у кого в файлі вже лежить true.
         if not merged.get("aec_off_migrated"):
             merged["meeting_mic_aec"] = False
             merged["aec_off_migrated"] = True

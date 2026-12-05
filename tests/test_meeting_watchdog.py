@@ -522,7 +522,7 @@ def test_fresh_stream_without_sound_yet_is_left_alone():
 
 
 # ── output switched mid-meeting (AirPods → speakers) ──────────────────────────
-# Льоша, 26.08.2026: "система має відпрацьовувати, навіть якщо я вимикаю
+# автор, 26.08.2026: "система має відпрацьовувати, навіть якщо я вимикаю
 # еірподси і переходжу на динаміки — це інструмент, який не має бекапу".
 def test_output_device_change_recovers_immediately():
     """Not after 45 s of proving it by silence — at the next tick, ~3 s."""

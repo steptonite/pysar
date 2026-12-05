@@ -170,7 +170,7 @@ def _mono_flag_path(title: str) -> str | None:
 
     for code, glyph in MODE_ICONS.items():
         if glyph == title:
-            # 04.12 Льоша: моно-прапори «не відрізняються, нема впізнаваності»
+            # 04.12 автор: моно-прапори «не відрізняються, нема впізнаваності»
             # (fr=it, de≈es≈th) → у смузі меню кольоровий чип, як у пігулці.
             for sub in ("flags", "flags_mono"):
                 p = Path(__file__).resolve().parent / sub / f"{code}.png"
@@ -451,6 +451,7 @@ def _utf16_slices(text: str, size: int):
 class Paster:
     # Verdict of the last Cmd+V ("inserted" / "failed" / "unknown"), see paste_text.
     last_verdict = "unknown"
+    _last_external = None  # last non-Pysar frontmost app seen by capture_target
 
     """Delivers dictated text where it was started.
 
@@ -479,7 +480,31 @@ class Paster:
         ax = Paster._capture_focused_ax(app)
         name = app.localizedName() if app is not None else "?"
         log(f"capture_target: app={name} ax={'yes' if ax is not None else 'none'}")
+        if app is not None and not Paster._is_self_app(app):
+            Paster._last_external = app  # where "paste again" goes when our own UI is in front
         return {"app": app, "ax": ax, "name": name}
+
+    @staticmethod
+    def _is_self_app(app) -> bool:
+        try:
+            return int(app.processIdentifier()) == os.getpid()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _target_for(app):
+        if app is None or app.isTerminated():
+            return None
+        return {"app": app, "ax": Paster._capture_focused_ax(app), "name": app.localizedName() or "?"}
+
+    @staticmethod
+    def capture_paste_target() -> dict:
+        """Target for "paste again": the frontmost app, or — when that is Pysar itself
+        (popover / menu / pill click took the focus) — the last external app."""
+        from ..pill import pick_paste_target
+
+        cur = Paster.capture_target()
+        return pick_paste_target(cur, Paster._is_self_app(cur.get("app")), Paster._last_external, Paster._target_for)
 
     @staticmethod
     def _capture_focused_ax(app):
@@ -1002,6 +1027,14 @@ class Tray:
         on_set_lang: Callable[[str], None] | None = None,
         dictation_mode: str = "batch",
         on_set_dictation_mode: Callable[[str], None] | None = None,
+        sound_cues: bool = True,
+        sound_cues_volume: str = "normal",
+        on_set_sound_cues: Callable[[bool], None] | None = None,
+        on_set_sound_cues_volume: Callable[[str], None] | None = None,
+        sound_cues_meeting: bool = True,
+        on_set_sound_cues_meeting: Callable[[bool], None] | None = None,
+        whisper_mode: bool = False,
+        on_set_whisper_mode: Callable[[bool], None] | None = None,
         hotkey: dict | None = None,
         lang_hotkeys: list[dict] | None = None,
         on_capture_hotkey: Callable[[str], None] | None = None,
@@ -1107,6 +1140,14 @@ class Tray:
         self._on_set_lang = on_set_lang
         self._dictation_mode = dictation_mode
         self._on_set_dictation_mode = on_set_dictation_mode
+        self._sound_cues = sound_cues
+        self._sound_cues_volume = sound_cues_volume
+        self._on_set_sound_cues = on_set_sound_cues
+        self._on_set_sound_cues_volume = on_set_sound_cues_volume
+        self._sound_cues_meeting = sound_cues_meeting
+        self._on_set_sound_cues_meeting = on_set_sound_cues_meeting
+        self._whisper_mode = whisper_mode
+        self._on_set_whisper_mode = on_set_whisper_mode
         self._hotkey = hotkey or dict(DEFAULT_HOTKEY)
         self._lang_hotkeys = lang_hotkeys or [dict(h) for h in DEFAULT_LANG_HOTKEYS]
         self._on_capture_hotkey = on_capture_hotkey
@@ -1244,6 +1285,7 @@ class Tray:
         self._populate_profiles_menu()
 
         self._settings_item = rumps.MenuItem(self._t("tray.settings"), callback=self._open_settings)
+        self._stop_item = rumps.MenuItem(self._t("tray.stopDictation"), callback=self._stop_clicked)
         # Temporary home of "paste again" until the v4 tray (04.12.2026).
         self._paste_last_item = rumps.MenuItem(
             self._t(
@@ -1266,6 +1308,7 @@ class Tray:
             None,
             self._lang_submenu,
             self._profiles_submenu,
+            self._stop_item,
             self._meeting_item,
             self._paste_last_item,
             self._settings_item,
@@ -1275,6 +1318,17 @@ class Tray:
     def _t(self, key: str, **kw) -> str:
         """Localized UI string in the current app language (see i18n.py)."""
         return t(self._ui_lang, key, **kw)
+
+    def _stop_clicked(self, _sender) -> None:
+        if self._on_pill_action:
+            threading.Thread(target=self._on_pill_action, args=("stop",), daemon=True).start()
+
+    def _sync_stop_item(self) -> None:
+        """«Зупинити диктовку» is in the menu only while a take is open (main thread)."""
+        with contextlib.suppress(Exception):
+            from ..tray_state import can_stop_dictation
+
+            self._stop_item._menuitem.setHidden_(not can_stop_dictation(self._tstate))
 
     def _paste_last_clicked(self, _sender) -> None:
         if self._on_paste_last:
@@ -1404,6 +1458,10 @@ class Tray:
                         "set_theme": self._set_theme,
                         "set_lang": self._set_lang,
                         "set_dictation_mode": self._set_dictation_mode,
+                        "set_sound_cues": self._set_sound_cues,
+                        "set_sound_cues_volume": self._set_sound_cues_volume,
+                        "set_sound_cues_meeting": self._set_sound_cues_meeting,
+                        "set_whisper_mode": self._set_whisper_mode,
                         "capture_hotkey": self._capture_hotkey,
                         "clear_hotkey": self._clear_hotkey,
                         "save_set": self._win_save_set,
@@ -1466,6 +1524,10 @@ class Tray:
             "ui_theme": self._ui_theme,
             "ui_lang": self._ui_lang,
             "dictation_mode": self._dictation_mode,
+            "sound_cues": self._sound_cues,
+            "sound_cues_volume": self._sound_cues_volume,
+            "sound_cues_meeting": self._sound_cues_meeting,
+            "whisper_mode": self._whisper_mode,
             "t": strings(self._ui_lang),
             "hotkey": dict(self._hotkey),
             "hotkey_label": binding_label(self._hotkey["keycode"], self._hotkey["mods"]),
@@ -1631,6 +1693,26 @@ class Tray:
                 self._t("notif.cantLogin"),
                 self._t("notif.cantLoginBody"),
             )
+
+    def _set_sound_cues(self, on: bool) -> None:
+        self._sound_cues = bool(on)
+        if self._on_set_sound_cues:
+            self._on_set_sound_cues(self._sound_cues)
+
+    def _set_sound_cues_meeting(self, on: bool) -> None:
+        self._sound_cues_meeting = bool(on)
+        if self._on_set_sound_cues_meeting:
+            self._on_set_sound_cues_meeting(self._sound_cues_meeting)
+
+    def _set_whisper_mode(self, on: bool) -> None:
+        self._whisper_mode = bool(on)
+        if self._on_set_whisper_mode:
+            self._on_set_whisper_mode(self._whisper_mode)
+
+    def _set_sound_cues_volume(self, vol: str) -> None:
+        self._sound_cues_volume = vol if vol in ("quiet", "normal") else "normal"
+        if self._on_set_sound_cues_volume:
+            self._on_set_sound_cues_volume(self._sound_cues_volume)
 
     def _set_dictation_mode(self, mode: str) -> None:
         self._dictation_mode = mode if mode in ("batch", "streaming") else "batch"
@@ -2400,6 +2482,7 @@ class Tray:
         def _do() -> None:
             with contextlib.suppress(Exception):
                 self._tstate = state_from_pill(state, self._tstate, **ctx)
+                self._sync_stop_item()
                 self._push_popover()
             with contextlib.suppress(Exception):
                 self._hud_obj().show_pill(state, self._ui_theme, self._ui_lang, **ctx)
@@ -2413,6 +2496,7 @@ class Tray:
         def _do() -> None:
             k = TrayKind(kind)
             self._tstate = TrayState(k, code, text, time.time() if k is TrayKind.RECORDING else None)
+            self._sync_stop_item()
             self._push_popover()
 
         AppHelper.callAfter(_do)
@@ -2583,6 +2667,10 @@ class Tray:
                     pb.clearContents()
                     pb.setString_forType_(rec.text, NSPasteboardTypeString)
 
+        def _stop_dictation() -> None:
+            _close()
+            self._stop_clicked(None)
+
         def _toggle_island() -> None:
             self._set_meeting_hidden(not self._meeting_hidden)
             self._push_popover()
@@ -2625,6 +2713,7 @@ class Tray:
             "quit": _quit,
             "paste_again": _paste_again,
             "copy_last": _copy_last,
+            "stop_dictation": _stop_dictation,
             "toggle_island": _toggle_island,
             "start_whisper": _start_whisper,
             "pick_mic": _pick_mic,
@@ -2733,7 +2822,20 @@ class Tray:
             NSApplication.sharedApplication().setActivationPolicy_(1)
         except Exception as e:
             print(f"⚠️ could not hide Dock icon: {e}")
+        # First run (no onboarding flag yet): open the welcome window by itself, before
+        # the person has to find the menu. The page shows the 3-step intro on load.
+        self._schedule_first_run_welcome()
         self._app.run()
+
+    def _schedule_first_run_welcome(self) -> None:
+        try:
+            from .settings_window import first_run_pending
+
+            if not first_run_pending():
+                return
+            AppHelper.callLater(1.5, lambda: self._open_settings(None, screen="hist"))
+        except Exception as e:
+            print(f"⚠️ could not schedule the welcome window: {e}")
 
     @staticmethod
     def _brand_app() -> None:

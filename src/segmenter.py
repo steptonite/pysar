@@ -40,7 +40,9 @@ class Segmenter:
         silence_margin: float,
         soft_seg_sec: float | None = None,
         micro_pause_sec: float = 0.3,
+        abs_min: float | None = None,
     ):
+        self._abs_min = self._ABS_MIN if abs_min is None else float(abs_min)
         self._block_dur = block_size / sample_rate
         self._pause_sec = pause_sec
         self._min_seg_sec = min_seg_sec
@@ -79,7 +81,7 @@ class Segmenter:
         else:
             self._noise += self._LEAK * (rms - self._noise)
 
-        threshold = max((self._noise or 0.0) * self._margin, self._ABS_MIN)
+        threshold = max((self._noise or 0.0) * self._margin, self._abs_min)
         voiced = rms > threshold
 
         if not self._buffering:
@@ -88,7 +90,7 @@ class Segmenter:
             # if the user starts talking immediately the noise floor seeds to the
             # speech level, so a margin test would never trip — but a run-on
             # monologue still must buffer and hit the MAX_SEG cap.
-            if rms > self._ABS_MIN:
+            if rms > self._abs_min:
                 self._buffering = True
                 self._seg_start_sample = block_start
                 self._buf.append(block)

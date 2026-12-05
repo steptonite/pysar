@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import diarize, postprocessor, server, thermal
+from . import diarize, postprocessor, server, sounds, thermal
 from .audiodev import default_output_device, output_is_running
 from .backend import HotkeyListener, Paster, TranscriptWindow, Tray, login_item_enabled
 from .config import (
@@ -206,6 +206,14 @@ class VoiceTyper:
             on_set_lang=self._on_set_lang,
             dictation_mode=self._settings.get("dictation_mode", "batch"),
             on_set_dictation_mode=self._on_set_dictation_mode,
+            sound_cues=bool(self._settings.get("sound_cues", True)),
+            sound_cues_volume=self._settings.get("sound_cues_volume", "normal"),
+            on_set_sound_cues=self._on_set_sound_cues,
+            on_set_sound_cues_volume=self._on_set_sound_cues_volume,
+            sound_cues_meeting=bool(self._settings.get("sound_cues_meeting", True)),
+            on_set_sound_cues_meeting=self._on_set_sound_cues_meeting,
+            whisper_mode=bool(self._settings.get("whisper_mode", False)),
+            on_set_whisper_mode=self._on_set_whisper_mode,
             hotkey=self._settings["hotkey"],
             lang_hotkeys=self._settings["lang_hotkeys"],
             on_capture_hotkey=self._on_capture_hotkey,
@@ -325,6 +333,28 @@ class VoiceTyper:
         return MODE_ICONS.get(self._mode, IDLE_ICON_FALLBACK)
 
     # ── Hotkey ───────────────────────────────────────────────────────────────
+    def _cue(self, kind: str) -> None:
+        """Quiet start/stop/cancel sound. Silent during a meeting capture, never raises."""
+        try:
+            if self._meeting or not self._settings.get("sound_cues", True):
+                return
+            sounds.play(kind, self._settings.get("sound_cues_volume", "normal"))
+        except Exception:
+            pass
+
+    def _meeting_cue(self, kind: str, wait: bool = False) -> None:
+        """Start/stop cue for a meeting capture. Called while NO capture is running
+        (before start / after stop), so it can never reach the recording. With
+        wait=True blocks for the cue length + a tail so the capture opens after it."""
+        try:
+            if not self._settings.get("sound_cues_meeting", True):
+                return
+            sounds.play(kind, self._settings.get("sound_cues_volume", "normal"))
+            if wait:
+                time.sleep(sounds.duration(kind) + 0.2)
+        except Exception:
+            pass
+
     def _on_toggle(self) -> None:
         if self._busy:
             return
@@ -357,6 +387,14 @@ class VoiceTyper:
             self._recorder.set_dataset(bool(self._settings.get("tts_dataset")))
             self._cancel.expire()  # a new take supersedes a pending "Undo"
             self._cancel_req = False
+            # Start cue goes out BEFORE the mic opens (NSSound is async) and the
+            # recorder blanks the first cue-length of audio, so it never reaches
+            # whisper or the segmenter.
+            cue_on = bool(self._settings.get("sound_cues", True)) and not self._meeting
+            self._recorder.whisper_mode = bool(self._settings.get("whisper_mode", False))
+            self._recorder.head_mute_sec = (sounds.duration("start") + 0.12) if cue_on else 0.0
+            if cue_on:
+                self._cue("start")
             if self._streaming:
                 self._start_streaming()
             else:
@@ -478,6 +516,7 @@ class VoiceTyper:
                 self._autostop_timer = None
             self._cancel_req = True
             wav = self._recorder.cancel()
+            self._cue("cancel")
             if self._streaming:
                 if self._seg_queue is not None:
                     self._seg_queue.put(None)
@@ -529,6 +568,11 @@ class VoiceTyper:
             self._tray.arm_escape(self._on_esc)
             self._tray.set_title("⏳")
             threading.Thread(target=self._process_wav, args=(wav,), daemon=True).start()
+        elif action == "stop":  # red button on the pill / tray menu / popover
+            if self._recording:
+                self._on_toggle()
+        elif action == "cancel":  # «esc» key drawn on the pill
+            self._on_esc()
         elif action == "paste_again":
             self._on_paste_last()
         elif action == "copy":
@@ -596,7 +640,7 @@ class VoiceTyper:
             return False
 
     def _log_dictation(self, text, original, target, lang, inserted, mode) -> None:
-        """Журнал диктовок (history/*.jsonl): текст лишається, поки Льоша сам не
+        """Журнал диктовок (history/*.jsonl): текст лишається, поки автор сам не
         видалить. Збій журналу не чіпає диктовку."""
         try:
             from . import history
@@ -621,7 +665,9 @@ class VoiceTyper:
             gen = self._pill(PillState.ERROR, title=self._t("pill.nothingLast"), sub="")
             self._pill_hide_later(2.0, gen)
             return
-        self._deliver(rec.text, self._paster.capture_target())
+        # Our own UI (popover, menu, pill) may be frontmost now: go to the last external app.
+        cap = getattr(self._paster, "capture_paste_target", None) or self._paster.capture_target
+        self._deliver(rec.text, cap())
 
     def _maybe_enhance(self, text: str, lang: str) -> str:
         """Post-dictation LLM styling (postprocessor.py) when enabled. Any
@@ -695,6 +741,7 @@ class VoiceTyper:
     def _finish(self) -> None:
         try:
             wav = self._recorder.stop()
+            self._cue("stop")
             if wav is None:
                 self._tray.set_status(self._t("st.tooShort"))
                 self._tray.set_title(self._idle_title())
@@ -969,6 +1016,7 @@ class VoiceTyper:
     def _finish_streaming(self) -> None:
         try:
             wav = self._recorder.stop()  # flushes the final segment through _enqueue_segment
+            self._cue("stop")
 
             # Persist the full clip for recoverability, as in batch mode.
             if wav is not None and self._settings["save_recordings"]:
@@ -1140,6 +1188,7 @@ class VoiceTyper:
         self._warn_if_mic_not_pinned(capture_mic, None if mic_aec else mic_uid)
         # 🔴 Before 24.08.2026 the recorder was built without either of these:
         # the chosen mic never reached SCK, and audio never reached the disk.
+        self._meeting_cue("meeting_start", wait=True)  # before the capture opens
         self._sysrec = SystemAudioRecorder(
             capture_mic=capture_mic,
             source_mode=source_mode,
@@ -1647,6 +1696,7 @@ class VoiceTyper:
             if self._sysrec is not None:
                 with contextlib.suppress(Exception):
                     self._sysrec.stop()
+        self._meeting_cue("meeting_stop")  # capture is already closed
         # How much audio actually reached the disk. 0.0 means the capture was mute
         # for the whole session — the failure that cost a one-off phone call on
         # 24.08.2026 and passed silently as an empty transcript.
@@ -1829,7 +1879,7 @@ class VoiceTyper:
                     self._tray.notify("Pysar", self._t("notif.diarNotReadyTitle"), msg)
                     return
             self._tray.set_status(self._t("st.diarRunning"))
-            # Рядок у меню ніхто не бачить, поки меню закрите: 11.09.2026 Льоша
+            # Рядок у меню ніхто не бачить, поки меню закрите: 11.09.2026 автор
             # 3 хв дивився на «спокійну» іконку й вирішив, що нічого не стартувало.
             with contextlib.suppress(Exception):
                 self._tray.show_hud(self._t("st.diarRunning"), "recognizing", icon="voices")
@@ -1848,7 +1898,7 @@ class VoiceTyper:
             return
         finally:
             # 🔴 06.09.2026: раніше статус скидався ЛИШЕ на успіху, тож будь-яка
-            # помилка лишала меню назавжди на «Розділяю спікерів…» — Льоша бачив
+            # помилка лишала меню назавжди на «Розділяю спікерів…» — автор бачив
             # завислий пункт, який не зникає. Статус — це індикатор роботи, а не
             # її результат: він мусить гаснути на КОЖНОМУ виході.
             with contextlib.suppress(Exception):
@@ -2015,6 +2065,23 @@ class VoiceTyper:
         self._settings["ui_lang"] = lang
         self._ui_lang = lang  # keep status-line strings in the new language
         save_settings(self._settings)
+
+    def _on_set_sound_cues(self, on: bool) -> None:
+        self._settings["sound_cues"] = bool(on)
+        save_settings(self._settings)
+
+    def _on_set_sound_cues_meeting(self, on: bool) -> None:
+        self._settings["sound_cues_meeting"] = bool(on)
+        save_settings(self._settings)
+
+    def _on_set_whisper_mode(self, on: bool) -> None:
+        self._settings["whisper_mode"] = bool(on)
+        save_settings(self._settings)
+
+    def _on_set_sound_cues_volume(self, vol: str) -> None:
+        self._settings["sound_cues_volume"] = vol if vol in sounds.VOLUMES else "normal"
+        save_settings(self._settings)
+        self._cue("start")  # preview at the new volume
 
     def _on_set_dictation_mode(self, mode: str) -> None:
         self._settings["dictation_mode"] = mode if mode in ("batch", "streaming") else "batch"

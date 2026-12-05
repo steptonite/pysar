@@ -42,7 +42,7 @@ def test_onboarding_routing():
     assert not sw.deliver_onboarding_text("hi")
     sw._OB_LIVE.update(step=1, win=object())
     assert not sw.deliver_onboarding_text("hi")
-    sw._OB_LIVE.update(step=2, win=object())  # no webview -> not handled, no raise
+    sw._OB_LIVE.update(step=3, win=object())  # no webview -> not handled, no raise
     assert not sw.deliver_onboarding_text("hi")
     sw._OB_LIVE.update(step=0, win=None)
 

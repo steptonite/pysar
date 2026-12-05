@@ -444,7 +444,7 @@ def onboarding_save(seen: bool = True, dismissed: bool = True) -> None:
         print(f"⚠️ could not save onboarding flag: {e}")
 
 
-# Live onboarding state (set by the page via the "ob_step" message): while step 2
+# Live onboarding state (set by the page via the "ob_step" message): while step 3
 # («Спробуй тут») is open, a dictation result goes straight into the page's
 # textarea through evaluateJavaScript — a ⌘V into our own WKWebView from an
 # accessory app never arrives (04.12.2026).
@@ -452,14 +452,14 @@ _OB_LIVE: dict = {"step": 0, "win": None}
 
 
 def onboarding_try_active() -> bool:
-    return _OB_LIVE.get("step") == 2 and _OB_LIVE.get("win") is not None
+    return _OB_LIVE.get("step") == 3 and _OB_LIVE.get("win") is not None
 
 
 def deliver_onboarding_text(text: str) -> bool:
     """Append *text* to the onboarding «try» field. True = handled (caller must
     not paste). Never raises."""
     win = _OB_LIVE.get("win")
-    if _OB_LIVE.get("step") != 2 or win is None or not text:
+    if _OB_LIVE.get("step") != 3 or win is None or not text:
         return False
     try:
         js = f"window.pysarOnbTry && window.pysarOnbTry({_encode(text)});"
@@ -475,6 +475,11 @@ def deliver_onboarding_text(text: str) -> bool:
     except Exception as e:
         print(f"⚠️ onboarding try-field delivery failed: {e}")
         return False
+
+
+def first_run_pending() -> bool:
+    """True while the welcome flag has never been written (clean first launch)."""
+    return not onboarding_flags()["seen"]
 
 
 def onboarding_needed(perms: dict, flags: dict | None = None) -> bool:
@@ -930,15 +935,25 @@ details summary{list-style:none;cursor:pointer}details summary::-webkit-details-
 #v-dict{position:relative}
 .pcanvas{position:absolute;inset:0;z-index:6;background:var(--win);display:flex;flex-direction:column}
 .pcanvas[hidden]{display:none}
+.pcanvas:not([hidden]){animation:pcin .16s ease-out}
+@keyframes pcin{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.pcanvas:not([hidden]){animation:none}}
 .pc-head{padding:26px 32px 10px;flex:none;display:flex;flex-direction:column;gap:6px;align-items:flex-start}
 .pc-head h1{font-size:20px;font-weight:700}
 .pc-back{padding:0 10px 0 6px;color:var(--acc);font-weight:600;border-color:transparent;gap:4px}
 .pc-back:hover{background:var(--fill)}
-.pc-body{flex:1;min-height:0;overflow:auto;padding:6px 32px 20px;max-width:640px;width:100%}
+.pc-body{flex:1;min-height:0;overflow:auto;padding:6px 32px 28px;width:100%;box-sizing:border-box}
 .pc-foot{flex:none;padding:12px 32px;border-top:1px solid var(--line);background:var(--win)}
 .pc-adv>summary{cursor:pointer;font-weight:600;color:var(--mut);min-height:30px;display:flex;align-items:center;margin-bottom:8px}
 .pc-adv .penh{margin-top:2px}
 .pcanvas .pform{background:transparent;border:0;padding:0}
+.prow.editing{background:var(--fill)}
+.pform.inl{margin:6px 0 10px;padding:14px;border-radius:10px;background:var(--card);border:1px solid var(--cardb)}
+.pform.inl textarea{width:100%;box-sizing:border-box}
+.pform.inl .frow{margin-top:4px}
+#prof-open{cursor:pointer}
+#prof-open:hover{background:var(--fill)}
+#prof-open .go{color:var(--mut);display:flex}
 .pc-foot{display:flex;gap:9px;align-items:center;justify-content:flex-end}
 .pc-foot button{height:28px;padding:0 16px;border-radius:7px;background:var(--ctl);border:1px solid var(--ctlb);font-weight:500}
 .pc-foot button.primary{background:var(--acc);color:var(--acc-tx);border-color:transparent}
@@ -1042,6 +1057,25 @@ details summary{list-style:none;cursor:pointer}details summary::-webkit-details-
           <div class="help" data-i18n="dict.modeHelp">Звичайний — розпізнає весь запис у кінці</div></div>
         <select id="dictmode" data-seg></select>
       </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="snd.label">Звук на початку й у кінці диктовки</div>
+          <div class="help" data-i18n="snd.help">Тихий дзвіночок: ти чуєш, що запис пішов і що закінчився</div></div>
+        <label class="toggle"><input type="checkbox" id="snd-on"><span class="track"></span><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="snd.meetLabel">Звук на початку й у кінці запису зустрічі</div>
+          <div class="help" data-i18n="snd.meetHelp">Ще тихіший за диктовку; грає до старту й після кінця запису, у запис не потрапляє</div></div>
+        <label class="toggle"><input type="checkbox" id="snd-meet"><span class="track"></span><span class="knob"></span></label>
+      </div>
+      <div class="row" id="snd-vol-row">
+        <div class="body"><div class="label" data-i18n="snd.vol">Гучність звуку</div></div>
+        <select id="snd-vol" data-seg></select>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="whisp.label">Режим шепоту</div>
+          <div class="help" data-i18n="whisp.help">Для тихої мови: нижчий поріг голосу й сильніше підсилення. Вимкни, коли говориш звичайно; на фоні телевізора краще не вмикати</div></div>
+        <label class="toggle"><input type="checkbox" id="whisp-on"><span class="track"></span><span class="knob"></span></label>
+      </div>
     </section>
 
     <div class="sec-title" data-i18n="langhk.label">Мови швидкого перемикання</div>
@@ -1049,13 +1083,24 @@ details summary{list-style:none;cursor:pointer}details summary::-webkit-details-
     <div class="note" data-i18n="langhk.help">Перемикай мову розпізнавання з будь-якого застосунку.</div>
 
     <div class="sec-title" data-i18n="pscreen.title">Профілі для мови</div>
-    <div class="ai" data-i18n="pscreen.ai" style="margin:0 2px 8px">Профіль — одне природне речення, яке підштовхує розпізнавання до твоєї лексики.</div>
+    <section>
+      <div class="row" id="prof-open" role="button" tabindex="0">
+        <div class="body"><div class="label" id="prof-open-l">Профілі</div>
+          <div class="help" data-i18n="prof.open.help">Підкажіть Писарю, про що ви диктуєте, і він краще впізнає ваші слова</div></div>
+        <span class="go" id="prof-open-ico" aria-hidden="true"></span>
+      </div>
+    </section>
     <div class="notice" id="notice"></div>
     <span id="prof-sub" hidden></span>
-    <div id="groups"></div>
-    <div class="pcanvas" id="pcanvas" hidden></div>
-
-    <section style="margin-top:12px">
+    <div class="pcanvas" id="profpage" hidden>
+      <div class="pc-head">
+        <button type="button" class="pc-back" id="prof-back"></button>
+        <h1 id="prof-h1"></h1>
+        <div class="ai" data-i18n="pscreen.ai" style="margin:0">Профіль підказує Писарю, про що ви говорите.</div>
+      </div>
+      <div class="pc-body">
+        <div id="groups"></div>
+    <section style="margin-top:18px">
       <div class="row">
         <div class="body"><div class="label" data-i18n="copyai.label">Скопіювати промпт для AI</div>
           <div class="help" data-i18n="copyai.help">Встав у ChatGPT / Gemini / Claude — він напише профілі як JSON, які ти імпортуєш нижче.</div></div>
@@ -1084,6 +1129,9 @@ details summary{list-style:none;cursor:pointer}details summary::-webkit-details-
         </div>
       </div>
     </section>
+
+      </div>
+    </div>
 
     <div class="sec-title" data-i18n="psec.sets">Набори профілів</div>
     <div id="sets"></div>
@@ -1337,27 +1385,28 @@ details summary{list-style:none;cursor:pointer}details summary::-webkit-details-
 <div class="ob" id="ob1">
   <div class="obc">
     <img class="appimg" id="appicon2" alt="">
-    <h1 data-i18n="v4.ob1.t">Писар слухає — ви говорите</h1>
-    <p class="lead" data-i18n="v4.ob1.l">Щоб диктувати, потрібні два дозволи. Зустрічі — за бажанням.</p>
-    <section class="card" id="ob-perms"></section>
+    <h1 data-i18n="v4.ob1.t">Писар перетворює ваш голос на текст</h1>
+    <p class="lead" data-i18n="v4.ob1.l">Ви говорите, а Писар сам друкує слова там, де ви пишете: у листі, чаті чи документі.</p>
+    <p class="lead" data-i18n="v4.ob3.t" style="margin-top:18px;font-weight:600">Якою мовою ви говорите?</p>
+    <div class="lgrid" id="ob-langs"></div>
   </div>
   <footer class="obf"><button class="ghost btn" id="ob-skip" data-i18n="v4.skip">Пропустити</button><span class="sp"></span><div class="dots"><i class="on"></i><i></i><i></i></div><button class="pri primary btn" data-go="2" data-i18n="v4.next">Далі</button></footer>
 </div>
 <div class="ob" id="ob2">
   <div class="obc">
-    <h1 data-i18n="v4.ob2.t">Один тап — і говори</h1>
-    <p class="lead" id="ob-hk-lead"></p>
-    <div class="kbig big"><span class="kt" data-i18n="v4.hk.key">клавіша</span><kbd id="ob-hk" style="min-width:60px;height:34px;font-size:15px"></kbd></div>
-    <div class="try"><span class="cap" data-i18n="v4.ob2.try">Спробуй тут</span><textarea id="ob-try" data-i18n-ph="v4.ob2.ph" placeholder="Текст з’явиться тут…"></textarea></div>
-    <button class="lnk" id="ob-change-hk" data-i18n="v4.ob2.change">Обрати іншу клавішу</button>
+    <h1 data-i18n="v4.obp.t">Дозволи</h1>
+    <p class="lead" data-i18n="v4.obp.l">Мак питає про них один раз. Перші два потрібні для диктовки, третій — лише для запису зустрічей.</p>
+    <section class="card" id="ob-perms"></section>
   </div>
   <footer class="obf"><button class="ghost btn" data-go="1" data-i18n="v4.back">Назад</button><span class="sp"></span><div class="dots"><i></i><i class="on"></i><i></i></div><button class="pri primary btn" data-go="3" data-i18n="v4.next">Далі</button></footer>
 </div>
 <div class="ob" id="ob3">
   <div class="obc">
-    <h1 data-i18n="v4.ob3.t">Якою мовою диктуєте?</h1>
-    <p class="lead" data-i18n="v4.ob3.l">Решту мов можна додати пізніше, у налаштуваннях диктовки.</p>
-    <div class="lgrid" id="ob-langs"></div>
+    <h1 data-i18n="v4.ob2.t">Одне натискання — і говоріть</h1>
+    <p class="lead" id="ob-hk-lead"></p>
+    <div class="kbig big"><span class="kt" data-i18n="v4.hk.key">клавіша</span><kbd id="ob-hk" style="min-width:60px;height:34px;font-size:15px"></kbd></div>
+    <div class="try"><span class="cap" data-i18n="v4.ob2.try">Спробуйте тут</span><textarea id="ob-try" data-i18n-ph="v4.ob2.ph" placeholder="Текст з’явиться тут…"></textarea></div>
+    <button class="lnk" id="ob-change-hk" data-i18n="v4.ob2.change">Обрати іншу клавішу</button>
   </div>
   <footer class="obf"><button class="ghost btn" data-go="2" data-i18n="v4.back">Назад</button><span class="sp"></span><div class="dots"><i></i><i></i><i class="on"></i></div><button class="pri primary btn" id="ob-done" data-i18n="v4.start">Почати</button></footer>
 </div>
@@ -1387,6 +1436,16 @@ const ico = (k, sz) => '<svg class="ic" width="' + (sz || 16) + '" height="' + (
 const iconBtn = (cls, k, label) => { const b = el("button", cls); b.type = "button"; b.innerHTML = ico(k); b.title = label; b.setAttribute("aria-label", label); return b; };
 // кнопка «значок + слово»
 const textIconBtn = (cls, k, label) => { const b = el("button", cls); b.type = "button"; b.innerHTML = ico(k) + "<span></span>"; b.lastChild.textContent = label; return b; };
+// 05.12.2026: drag the window by its empty top strip / page header (the webview
+// covers the titlebar, so AppKit never sees those presses on its own).
+document.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.detail > 1) return;
+  const t = e.target;
+  if (t.closest("button,a,input,select,textarea,label,[contenteditable],[role=button],.no-drag")) return;
+  const inTop = e.clientY <= 40;
+  const inHead = !!t.closest(".vh");
+  if (inTop || inHead) send("win_drag");
+}, true);
 function send(action, value){
   const msg = (value === undefined) ? {action} : {action, value};
   window.webkit.messageHandlers.pysarBridge.postMessage(JSON.stringify(msg));
@@ -1499,6 +1558,23 @@ function applyI18n(){
     dictmode.appendChild(o);
   });
   dictmode.addEventListener("change", () => send("set_dictation_mode", dictmode.value));
+
+  const sndOn = $("snd-on"), sndVol = $("snd-vol"), sndRow = $("snd-vol-row");
+  [["quiet",T("snd.quiet","Тихо")],["normal",T("snd.normal","Звичайно")]].forEach(([val,label]) => {
+    const o = document.createElement("option");
+    o.value = val; o.textContent = label;
+    if (val === (STATE.sound_cues_volume || "normal")) o.selected = true;
+    sndVol.appendChild(o);
+  });
+  const sndMeet = $("snd-meet"), whispOn = $("whisp-on");
+  const sndSync = () => sndRow.classList.toggle("disabled", !(sndOn.checked || sndMeet.checked));
+  sndOn.checked = STATE.sound_cues !== false; sndSync();
+  sndOn.addEventListener("change", () => { STATE.sound_cues = sndOn.checked; sndSync(); send("set_sound_cues", sndOn.checked); });
+  sndMeet.checked = STATE.sound_cues_meeting !== false; sndSync();
+  sndMeet.addEventListener("change", () => { STATE.sound_cues_meeting = sndMeet.checked; sndSync(); send("set_sound_cues_meeting", sndMeet.checked); });
+  whispOn.checked = STATE.whisper_mode === true;
+  whispOn.addEventListener("change", () => { STATE.whisper_mode = whispOn.checked; send("set_whisper_mode", whispOn.checked); });
+  sndVol.addEventListener("change", () => { STATE.sound_cues_volume = sndVol.value; send("set_sound_cues_volume", sndVol.value); });
 
   $("rec-path").textContent = STATE.recordings_dir || "";
   $("open-folder").addEventListener("click", () => send("open_folder"));
@@ -1638,7 +1714,7 @@ function applyI18n(){
   mtLang.addEventListener("change", () => send("set_meeting_lang", mtLang.value || null));
 
   const diarReady = () => !!(STATE.diar_status && STATE.diar_status.ready);
-  // ── ОДИН список замість двох сутностей (06.09.2026, рішення Льоші) ────────
+  // ── ОДИН список замість двох сутностей (06.09.2026, рішення автора) ────────
   // Було: зверху «Розмежування мовців», знизу окремий перемикач «Розділяти
   // спікерів» — дві ручки на одне питання «хто говорить», і людина не розуміла,
   // що з чим поєднувати. Тепер це одна шкала глибини: без розмітки → канали →
@@ -1994,12 +2070,13 @@ function renderProfiles(){
 
   const langs = [...new Set(profiles.map(p => p.language || "uk"))];
   const cur = STATE.current_lang;
-  if (!langs.includes("auto")) langs.push("auto");
   langs.sort((a, b) => (a === cur ? -1 : b === cur ? 1 : a.localeCompare(b)));
   if (langs.length === 0) langs.push(cur || "uk");
   const langOptions = ALL_LANGS;  // create a profile in any language → its group appears
 
   $("prof-sub").textContent = T("prof.count", "Profiles: {n}").replace("{n}", profiles.length);
+  labelProfilePage();
+  $("prof-open-l").textContent = T("prof.rowTitle", "Профілі ({n})").replace("{n}", profiles.length);
 
   langs.forEach(lang => {
     const g = el("div", "pgroup");
@@ -2064,37 +2141,61 @@ function renderProfiles(){
   });
 }
 
-// Profile editor = its own canvas (overlay over the Dictation view), opened from the
-// list. Visible: name, language, "how much to change". Everything else sits in a
-// collapsed "Додатково". `profile` null → create; else edit (original name lets a
-// rename happen server-side).
-function closeProfileCanvas(){ const c = $("pcanvas"); if (c) { c.hidden = true; c.innerHTML = ""; } }
+// All profiles live on ONE sub-page (#profpage), opened from a single row on the
+// Dictation page. Editing a profile expands its own row in place (no further page).
+// Visible: «what do you dictate about» (the prompt, first and main) and one optional
+// field with exact spellings. Everything else sits in one collapsed «Ще»; the fields
+// are always read back on Save, so already-filled enhance.* data is never wiped.
+function openProfilePage(){
+  const pg = $("profpage"); if (!pg) return;
+  pg.hidden = false;
+  const b = pg.querySelector(".pc-body"); if (b) b.scrollTop = 0;
+}
+function closeProfileCanvas(){
+  const open = document.querySelector("#groups .pform.inl");
+  if (open) { closeProfileForm(); return; }
+  const pg = $("profpage"); if (pg) pg.hidden = true;
+}
+function closeProfileForm(){
+  document.querySelectorAll("#groups .pform.inl").forEach(n => n.remove());
+  document.querySelectorAll("#groups .prow.editing").forEach(n => n.classList.remove("editing"));
+}
 function openForm(sec, anchorRow, lang, langOptions, profile){
-  const cv = $("pcanvas"); if (!cv) return;
-  cv.innerHTML = ""; cv.hidden = false;
   const H = (k) => (typeof HX === "function" ? HX(k) : k);
-  const f = el("div", "pform pcard");
-  const part = (title, hint) => {
-    const d = el("div", "ppart"); if (title) d.appendChild(el("div", "ptitle", title));
-    if (hint) d.appendChild(el("div", "phint", hint)); f.appendChild(d); return d;
-  };
+  const wasOpen = anchorRow && anchorRow.classList.contains("editing");
+  closeProfileForm();
+  if (wasOpen) return;  // second tap on «Редагувати» folds the row back
+  const f = el("div", "pform pcard inl");
   const fld = (box, label) => { const l = el("label", null, label); box.appendChild(l); return l; };
+  const hint = (box, txt) => { box.appendChild(el("div", "phint", txt)); };
   const enh0 = profile && profile.enhance ? profile.enhance : null;
+  const lines = (v) => (v || []).join("\n");
 
-  // header: back + title
-  const hd = el("div", "pc-head");
-  const back = textIconBtn("pc-back", "back", H("pc.back"));
-  back.addEventListener("click", closeProfileCanvas);
-  hd.appendChild(back);
-  hd.appendChild(el("h1", null, profile ? profile.name : H("pc.new")));
-  cv.appendChild(hd);
+  // 1 — головне: про що диктуєте (це і є prompt профілю)
+  const pr = el("div", "ppart"); fld(pr, T("pc.about", "Про що ви диктуєте"));
+  const ta = document.createElement("textarea"); ta.rows = 3;
+  ta.placeholder = T("pc.about.ph", "Напр.: Пишу листи клієнтам про ремонт квартир. Згадую Леруа Мерлен, гіпсокартон, ґрунтовку.");
+  ta.value = profile ? (profile.prompt || "") : ""; pr.appendChild(ta);
+  hint(pr, T("pc.about.h", "Одне-два речення своїми словами. Так Писар краще впізнає ваші слова."));
+  f.appendChild(pr);
 
-  // 1 — Основне: назва, мова
-  const p1 = part("");
+  // 2 — одне необов'язкове поле
+  const gl = el("div", "ppart"); fld(gl, T("pc.gloss2", "Слова, які писати саме так (необов'язково)"));
+  const gloss = document.createElement("textarea"); gloss.rows = 2;
+  gloss.placeholder = T("pc.gloss2.ph", "Напр.:\nЛеруа Мерлен\nPostgreSQL");
+  gloss.value = lines(enh0 && enh0.glossary); gl.appendChild(gloss);
+  hint(gl, T("pc.gloss2.h", "Імена, назви, терміни. Кожне з нового рядка."));
+  f.appendChild(gl);
+
+  // 3 — «Ще» (згорнуто): назва, мова, наскільки правити, тон, «чого не писати», приклади
+  const adv = document.createElement("details"); adv.className = "pc-adv";
+  const sm = document.createElement("summary"); sm.innerHTML = ico("chev") + "<span></span>"; sm.lastChild.textContent = T("pc.more2", "Ще"); adv.appendChild(sm);
+  const box = el("div", "penh"); adv.appendChild(box);
+
   const g2 = el("div", "pgrid");
   const c1 = el("div"); fld(c1, T("form.name", "Name"));
   const name = el("input"); name.type = "text"; name.value = profile ? profile.name : "";
-  name.placeholder = T("form.namePh", "e.g. Розробка / код"); c1.appendChild(name);
+  name.placeholder = T("pc.name.ph", "Напр.: Робота. Можна лишити порожнім"); c1.appendChild(name);
   const c2 = el("div"); fld(c2, T("form.lang", "Language"));
   const langSel = document.createElement("select");
   langOptions.forEach(code => {
@@ -2103,23 +2204,16 @@ function openForm(sec, anchorRow, lang, langOptions, profile){
     if (code === (profile ? (profile.language || lang) : lang)) o.selected = true;
     langSel.appendChild(o);
   });
-  c2.appendChild(langSel); g2.appendChild(c1); g2.appendChild(c2); p1.appendChild(g2);
+  c2.appendChild(langSel); g2.appendChild(c1); g2.appendChild(c2); box.appendChild(g2);
 
-  // 2 — Наскільки правити (порожньо = діють загальні налаштування)
-  const p3 = part("");
   const lc = el("div"); fld(lc, H("pc.level"));
   const lvl = document.createElement("select");
   [["", H("pc.level.global")], ["punct", H("pc.level.punct")], ["clean", H("pc.level.clean")], ["rewrite", H("pc.level.rewrite")]].forEach(([v, t]) => {
     const o = document.createElement("option"); o.value = v; o.textContent = t;
     if (v === (enh0 ? enh0.level : "")) o.selected = true; lvl.appendChild(o);
   });
-  lc.appendChild(lvl); p3.appendChild(lc);
-  p3.appendChild(el("div", "phint", H("pc.level.h")));
+  lc.appendChild(lvl); hint(lc, H("pc.level.h")); box.appendChild(lc);
 
-  // 3 — Додатково (згорнуто)
-  const adv = document.createElement("details"); adv.className = "pc-adv";
-  const sm = document.createElement("summary"); sm.innerHTML = ico("chev") + "<span></span>"; sm.lastChild.textContent = H("pc.more"); adv.appendChild(sm);
-  const box = el("div", "penh"); adv.appendChild(box);
   const tc = el("div"); fld(tc, H("pc.tone"));
   const tone = document.createElement("select");
   [["", H("pc.tone.none")], ["casual", H("pc.tone.casual")], ["business", H("pc.tone.business")], ["neutral", H("pc.tone.neutral")]].forEach(([v, t]) => {
@@ -2127,59 +2221,71 @@ function openForm(sec, anchorRow, lang, langOptions, profile){
     if (v === (enh0 ? enh0.tone || "" : "")) o.selected = true; tone.appendChild(o);
   });
   tc.appendChild(tone); box.appendChild(tc);
-  const lines = (v) => (v || []).join("\n");
-  const gl = el("div"); fld(gl, H("pc.gloss"));
-  const gloss = document.createElement("textarea"); gloss.rows = 3; gloss.value = lines(enh0 && enh0.glossary); gl.appendChild(gloss);
+
   const bn = el("div"); fld(bn, H("pc.banned"));
-  const banned = document.createElement("textarea"); banned.rows = 2; banned.value = lines(enh0 && enh0.banned); bn.appendChild(banned);
-  box.appendChild(gl); box.appendChild(bn);
+  const banned = document.createElement("textarea"); banned.rows = 2; banned.value = lines(enh0 && enh0.banned);
+  banned.placeholder = T("pc.banned.ph", "Напр.:\nтипу\nкороче"); bn.appendChild(banned); box.appendChild(bn);
+
   const exW = el("div"); fld(exW, H("pc.examples"));
   const exRows = [];
   const ex0 = (enh0 && enh0.examples) || [];
   for (let i = 0; i < 3; i++) {
     const r = el("div", "pgrid");
-    const a = document.createElement("textarea"); a.rows = 2; a.placeholder = H("pc.ex.in"); a.value = (ex0[i] || {}).in || "";
-    const b = document.createElement("textarea"); b.rows = 2; b.placeholder = H("pc.ex.out"); b.value = (ex0[i] || {}).out || "";
+    const a = document.createElement("textarea"); a.rows = 2; a.placeholder = T("pc.ex.in.ph", "Було: леруа мерлен"); a.value = (ex0[i] || {}).in || "";
+    const b = document.createElement("textarea"); b.rows = 2; b.placeholder = T("pc.ex.out.ph", "Стало: Леруа Мерлен"); b.value = (ex0[i] || {}).out || "";
     r.appendChild(a); r.appendChild(b); exW.appendChild(r); exRows.push([a, b]);
   }
   box.appendChild(exW);
-  const pr = el("div"); fld(pr, H("pc.prime")); pr.appendChild(el("div", "phint", H("pc.prime.h")));
-  const ta = document.createElement("textarea");
-  ta.value = profile ? (profile.prompt || "") : ""; pr.appendChild(ta);
-  const estLbl = el("div", "est");
-  const upd = () => { estLbl.textContent = "≈ " + est(ta.value) + " " + T("form.tokens", "tokens"); };
-  ta.addEventListener("input", upd); upd(); pr.appendChild(estLbl);
-  box.appendChild(pr);
   f.appendChild(adv);
-  if (enh0 && (enh0.tone || (enh0.glossary || []).length || (enh0.banned || []).length || ex0.length)) adv.open = true;
+  if (enh0 && (enh0.level || enh0.tone || (enh0.banned || []).length || ex0.length)) adv.open = true;
 
-  const frow = el("div", "frow pc-foot");
+  const frow = el("div", "frow");
   const cancel = el("button", "ghost", T("form.cancel", "Cancel"));
-  cancel.addEventListener("click", closeProfileCanvas);
+  cancel.addEventListener("click", closeProfileForm);
   const save = el("button", "primary", T("form.save", "Save"));
   save.addEventListener("click", () => {
     const split = (t) => t.split("\n").map(x => x.trim()).filter(Boolean);
     const gl_ = split(gloss.value), bn_ = split(banned.value);
     const exs = exRows.map(([a, b]) => ({in: a.value.trim(), out: b.value.trim()})).filter(e => e.in && e.out);
     const anyAdv = !!(tone.value || gl_.length || bn_.length || exs.length);
-    // the recognition sentence is optional in the UI; the store needs one → fall back to the glossary / the name
-    const prompt = ta.value.trim() || gl_.join(", ") || name.value.trim();
+    // the prompt is the main field; if empty the store still needs one → glossary / name
+    const text = ta.value.trim();
+    const prompt = text || gl_.join(", ") || name.value.trim();
+    // a name is only an identifier: if left empty, take it from what the person wrote
+    const autoName = (text || gl_[0] || "").split(/\s+/).slice(0, 3).join(" ").replace(/[.,;:!?]+$/, "").slice(0, 28);
+    const nm = name.value.trim() || autoName;
+    if (!nm) { ta.focus(); return; }
     const payload = {
-      name: name.value.trim(), language: langSel.value,
+      name: nm, language: langSel.value,
       prompt: prompt, original: profile ? profile.name : "",
       originalLanguage: profile ? (profile.language || lang) : "",
       enhance: (lvl.value || anyAdv) ? {
-        level: lvl.value || "clean", tone: tone.value, glossary: gl_, banned: bn_, examples: exs,
+        level: lvl.value || (enh0 && enh0.level) || "clean", tone: tone.value, glossary: gl_, banned: bn_, examples: exs,
       } : "off",
     };
-    if (!payload.name) { name.focus(); return; }
-    closeProfileCanvas();
+    closeProfileForm();
     send("save_profile", payload);  // Python persists then pushes fresh state
   });
-  frow.appendChild(cancel); frow.appendChild(save);
-  const body = el("div", "pc-body"); body.appendChild(f); cv.appendChild(body); cv.appendChild(frow);
-  name.focus();
+  frow.appendChild(cancel); frow.appendChild(save); f.appendChild(frow);
+
+  if (anchorRow) { anchorRow.classList.add("editing"); anchorRow.after(f); }
+  else sec.appendChild(f);
+  if (anchorRow) anchorRow.scrollIntoView({block: "start"}); else f.scrollIntoView({block: "nearest"});
+  ta.focus();
 }
+function labelProfilePage(){
+  const ic = $("prof-open-ico"); if (ic) ic.innerHTML = ico("chev");
+  const bk = $("prof-back"); if (bk) { bk.innerHTML = ico("back") + "<span></span>"; bk.lastChild.textContent = T("prof.back", "Налаштування"); }
+  const h1 = $("prof-h1"); if (h1) h1.textContent = T("prof.pageTitle", "Профілі");
+}
+(function(){
+  const row = $("prof-open"), bk = $("prof-back");
+  if (bk) bk.addEventListener("click", () => { closeProfileForm(); $("profpage").hidden = true; });
+  if (row) {
+    row.addEventListener("click", openProfilePage);
+    row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openProfilePage(); } });
+  }
+})();
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeProfileCanvas(); });
 
 // A set is a named bundle of profiles activated all-at-once by ⌃⌥<digit> (the
@@ -2538,11 +2644,14 @@ const FLAGS = /*__FLAGS__*/{};
 const VIEW_ALIAS = {main: "sys", profiles: "dict", hotkeys: "dict", enhance: "dict",
   meeting: "meet", ft: "meet"};
 function show(name){
+  const wantProfiles = name === "profiles";
   name = VIEW_ALIAS[name] || name;
   view = name;
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === "v-" + name));
   document.querySelectorAll(".nav").forEach(b => b.classList.toggle("on", b.dataset.v === name));
   document.querySelectorAll(".scroll").forEach(s => { s.scrollTop = 0; });
+  if (wantProfiles && typeof openProfilePage === "function") openProfilePage();
+  else { const pp = document.getElementById("profpage"); if (pp && !pp.hidden) { pp.hidden = true; } }
 }
 document.querySelectorAll(".nav").forEach(b => b.addEventListener("click", () => show(b.dataset.v)));
 function setCompact(on, save){
@@ -3056,6 +3165,13 @@ class SettingsWindow:
         self._extras = _Extras(self)
         # Window-owned handlers first; the app's own win on any name clash.
         self._handlers = {**self._extras.handlers(), **handlers}
+        # 05.12.2026: the WKWebView fills the whole window (titlebar included) and
+        # eats mouse-downs, so setMovableByWindowBackground never fires — the author
+        # couldn't drag the window by its top. JS reports a press on an empty top
+        # area ("win_drag"); we replay the remembered mouse-down into AppKit.
+        self._handlers.setdefault("win_drag", self._begin_drag)
+        self._last_down = None
+        self._down_monitor = None
         self._window = None
         self._webview = None
         self._bridge = None
@@ -3229,6 +3345,31 @@ class SettingsWindow:
             # remember size and position between launches (NSWindow autosave)
             self._restored = bool(win.setFrameUsingName_("PysarSettingsWindow"))
             win.setFrameAutosaveName_("PysarSettingsWindow")
+        self._install_down_monitor()
+
+    def _install_down_monitor(self) -> None:
+        """Remember the last left mouse-down inside this window (for win_drag)."""
+        if self._down_monitor is not None:
+            return
+        with contextlib.suppress(Exception):
+            from AppKit import NSEvent
+
+            def _seen(ev):
+                with contextlib.suppress(Exception):
+                    if self._window is not None and ev.window() == self._window:
+                        self._last_down = ev
+                return ev
+
+            self._down_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(1 << 1, _seen)
+
+    def _begin_drag(self, *_a) -> None:
+        ev, win = self._last_down, self._window
+        if ev is None or win is None:
+            return
+        with contextlib.suppress(Exception):
+            from AppKit import NSEvent
+            if NSEvent.pressedMouseButtons() & 1:  # still held → real drag
+                win.performWindowDragWithEvent_(ev)
 
 
 def _make_bridge_class():

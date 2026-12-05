@@ -186,7 +186,7 @@ def test_scope_cannot_revive_a_disabled_guard():
 
 
 def test_pause_writes_the_real_temperatures_to_the_log(capsys):
-    # 11.09.2026, Льоша: «важливо щоб реальна темпа захоплювалась» — у лог іде
+    # 11.09.2026, автор: «важливо щоб реальна темпа захоплювалась» — у лог іде
     # кожен замір паузи з назвою ядра, а кінець — із тривалістю й піком.
     temps = iter([113.4, 104.2, 89.6])
     gate = thermal.ThermalGate(
