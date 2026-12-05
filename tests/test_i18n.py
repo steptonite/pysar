@@ -18,7 +18,7 @@ def test_every_ui_lang_resolves():
 
 def test_t_interpolates_named_fields():
     assert t("en", "st.keepLast", n=5) == "Keeping last 5 recordings"
-    assert t("uk", "tray.hotkey", label="Caps Lock") == "Хоткей: Caps Lock"
+    assert t("uk", "tray.hotkey", label="Caps Lock") == "Клавіша: Caps Lock"
 
 
 def test_t_unknown_lang_falls_back_to_uk():

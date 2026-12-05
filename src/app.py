@@ -19,24 +19,34 @@ from . import diarize, postprocessor, server, thermal
 from .audiodev import default_output_device, output_is_running
 from .backend import HotkeyListener, Paster, TranscriptWindow, Tray, login_item_enabled
 from .config import (
+    CANCEL_UNDO_SEC,
     DEFAULT_MODE,
+    DICTATION_AUTOSTOP_MIN,
     IDLE_ICON_FALLBACK,
+    INSERTED_PILL_SEC,
     LANG_SEED,
     MAX_PROFILE_SETS,
     MENU_MODES,
+    MIC_SILENT_AFTER_SEC,
+    MIC_SILENT_RMS,
     MODE_ICONS,
     MODE_LABELS,
     MODES,
+    PASTE_LAST_HOTKEY,
     binding_label,
     is_bindable,
     set_hotkey_bindings,
 )
+from . import enhance_guard, self_correct
 from .i18n import t
 from .meetingfilter import MeetingFilter
+from .paths import data_dir
+from .pill import CancelWindow, LastText, PillState, SilenceWatch, autostop_due
 from .profiles import (
     STYLE_PRESETS,
     compose_prompt,
     compose_style_prompt,
+    enhance_plan,
     import_conflicts,
     merge_profiles,
     parse_imported,
@@ -63,6 +73,7 @@ from .recordings import (
 from .syscap import SystemAudioRecorder, displays_present, mic_pinning_supported
 from .transcriber import is_alive, transcribe, transcribe_meeting
 from .transcripts import TranscriptFile, set_transcripts_dir
+from .tray_state import ERR_MIC, ERR_WHISPER, TrayKind
 
 
 def _mic_uid_for_name(name: str | None) -> str | None:
@@ -90,6 +101,11 @@ def _mic_uid_for_name(name: str | None) -> str | None:
 
 
 class VoiceTyper:
+    # Class-level default: tests (and any partially built instance) that reach
+    # _process_segment without __init__ must see "no Esc pressed".
+    _cancel_req = False
+    _pill_gen = 0
+
     def __init__(self):
         # Persisted settings (off by default — audio stays in memory).
         self._settings = load_settings()
@@ -106,6 +122,17 @@ class VoiceTyper:
 
         self._recorder = AudioRecorder(device=self._settings.get("mic"))
         self._paster = Paster()
+        # Dictation pill state (04.12.2026): the last text (memory + one file that
+        # is overwritten — never a journal), the Esc/"Undo" window, mic-silence
+        # watch, and the ticker/auto-stop bookkeeping.
+        self._last = LastText(data_dir() / "last_text.json")
+        self._cancel = CancelWindow(CANCEL_UNDO_SEC)
+        self._silence = SilenceWatch(MIC_SILENT_AFTER_SEC, MIC_SILENT_RMS)
+        self._pill_gen = 0  # bumped on every pill change; delayed hides check it
+        self._rec_started = 0.0
+        self._cancel_req = False  # Esc pressed while recognizing / mid-stream
+        self._autostop_timer: threading.Timer | None = None
+        self._ticker_stop = threading.Event()
         self._recording = False
         self._busy = False  # blocks re-entry while a transcription is in flight
         self._streaming = False  # this session uses the streaming path
@@ -187,6 +214,10 @@ class VoiceTyper:
             on_save_set=self._on_save_set,
             on_delete_set=self._on_delete_set,
             on_activate_set=self._on_activate_set,
+            on_paste_last=self._on_paste_last,
+            on_pill_action=self._on_pill_action,
+            last_provider=self._last.get,
+            on_start_whisper=self._on_start_whisper,
             on_toggle_meeting=self._on_toggle_meeting,
             meeting_capture_mic=self._settings.get("meeting_capture_mic", True),
             meeting_save_file=self._settings.get("meeting_save_file", True),
@@ -240,6 +271,7 @@ class VoiceTyper:
             on_set_enhance_style=self._on_set_enhance_style,
             enhance_status_provider=self._enhance_status,
             on_set_transcripts_dir=self._on_set_transcripts_dir,
+            on_hist_set_last=self._on_hist_set_last,
         )
 
         # Raise the Input Monitoring / Accessibility system prompts ourselves —
@@ -259,6 +291,7 @@ class VoiceTyper:
         threading.Thread(
             target=self._listener.start,
             args=(self._on_toggle, self._on_mode_select, self._on_activate_set),
+            kwargs={"on_paste_last": self._on_paste_last},
             daemon=True,
         ).start()
 
@@ -270,6 +303,11 @@ class VoiceTyper:
 
         # Show the active language in the menu bar from the start.
         self._tray.set_title(self._idle_title())
+        # Маркери «йде запис» від мертвих процесів — геть (Історія не бреше про стару зустріч).
+        with contextlib.suppress(Exception):
+            from .history import clear_stale_live
+
+            clear_stale_live()
 
     def run(self) -> None:
         self._tray.run()
@@ -317,17 +355,273 @@ class VoiceTyper:
             # Read the dataset toggle at the top of every take, so flipping it in
             # Settings takes effect on the next dictation and never mid-recording.
             self._recorder.set_dataset(bool(self._settings.get("tts_dataset")))
+            self._cancel.expire()  # a new take supersedes a pending "Undo"
+            self._cancel_req = False
             if self._streaming:
                 self._start_streaming()
             else:
                 self._recorder.start()
+            self._pill_begin()
         else:
             self._recording = False
             self._busy = True
+            self._pill_stop_listening()
             self._tray.set_title("⏳")
             self._tray.set_status(self._t("st.transcribing"))
             target = self._finish_streaming if self._streaming else self._finish
             threading.Thread(target=target, daemon=True).start()
+
+    # ── Dictation pill ────────────────────────────────────────────────────────
+    def _flag_code(self) -> str:
+        return MODES.get(self._mode, MODES[DEFAULT_MODE])["language"]
+
+    def _keys_label(self) -> str:
+        return binding_label(PASTE_LAST_HOTKEY["keycode"], PASTE_LAST_HOTKEY["mods"])
+
+    def _pill(self, state, **ctx) -> int:
+        """Show the pill in `state`; returns a generation token for delayed hides."""
+        self._pill_gen += 1
+        self._pill_problem = PillState.coerce(state) in (PillState.MIC_SILENT, PillState.ERROR)
+        ctx.setdefault("keys", self._keys_label())
+        self._tray.show_pill(state, **ctx)
+        return self._pill_gen
+
+    def _pill_hide_later(self, sec: float, gen: int) -> None:
+        """Hide the pill after `sec` — but only if nothing newer replaced it."""
+
+        def _go() -> None:
+            if self._pill_gen == gen:
+                self._pill_idle()
+
+        t = threading.Timer(sec, _go)
+        t.daemon = True
+        t.start()
+
+    def _pill_idle(self) -> None:
+        self._pill_gen += 1
+        self._tray.hide_hud()
+        self._tray.disarm_escape()
+        # A pill-borne problem (mic-silent / take error) must not outlive the pill:
+        # the tray hero kept «Тиша» until the next take (04.12.2026).
+        if getattr(self, "_pill_problem", False):
+            self._pill_problem = False
+            with contextlib.suppress(Exception):
+                self._tray.set_state(TrayKind.READY)
+
+    def _pill_begin(self) -> None:
+        """Recording started: pill with live bars, Esc armed, ticker + auto-stop."""
+        self._rec_started = time.time()
+        self._silence.reset()
+        self._ticker_stop.clear()
+        self._pill(PillState.LISTENING, elapsed=0.0, flag=self._flag_code())
+        self._tray.arm_escape(self._on_esc)
+        threading.Thread(target=self._ticker_loop, daemon=True).start()
+        if self._autostop_timer is not None:
+            self._autostop_timer.cancel()
+        if DICTATION_AUTOSTOP_MIN > 0:
+            self._autostop_timer = threading.Timer(DICTATION_AUTOSTOP_MIN * 60.0, self._autostop)
+            self._autostop_timer.daemon = True
+            self._autostop_timer.start()
+
+    def _pill_stop_listening(self) -> None:
+        self._ticker_stop.set()
+        if self._autostop_timer is not None:
+            self._autostop_timer.cancel()
+            self._autostop_timer = None
+        sec = max(0, int(time.time() - self._rec_started))
+        self._pill(PillState.RECOGNIZING, sec=sec, progress=None)
+
+    def _ticker_loop(self) -> None:
+        """10 Hz while recording: level bars + timer; flips to mic-silent when the
+        bars have been frozen for MIC_SILENT_AFTER_SEC."""
+        was_silent = False
+        while not self._ticker_stop.wait(0.1):
+            if not self._recording:
+                break
+            level = self._recorder.level()
+            elapsed = time.time() - self._rec_started
+            silent = self._silence.feed(level)
+            if silent != was_silent:
+                was_silent = silent
+                self._pill(
+                    PillState.MIC_SILENT if silent else PillState.LISTENING,
+                    elapsed=elapsed,
+                    flag=self._flag_code(),
+                )
+            else:
+                self._tray.pill_level(level, elapsed)
+
+    def _autostop(self) -> None:
+        """Anti-stuck Caps Lock: a take this long is stopped, with a visible note."""
+        if not self._recording or not autostop_due(
+            self._rec_started, time.time(), DICTATION_AUTOSTOP_MIN
+        ):
+            return
+        self._pill(
+            PillState.ERROR,
+            title=self._t("pill.autostop", min=DICTATION_AUTOSTOP_MIN),
+            sub=self._t("pill.autostopSub"),
+        )
+        time.sleep(1.8)
+        if self._recording:
+            self._on_toggle()
+
+    def _on_esc(self) -> None:
+        """Esc while the pill is alive. Listening -> stop capturing, keep the audio
+        for "Undo" (5 s). Recognizing -> drop the result, keep the audio the same way."""
+        if self._recording:
+            self._recording = False
+            self._busy = True
+            self._ticker_stop.set()
+            if self._autostop_timer is not None:
+                self._autostop_timer.cancel()
+                self._autostop_timer = None
+            self._cancel_req = True
+            wav = self._recorder.cancel()
+            if self._streaming:
+                if self._seg_queue is not None:
+                    self._seg_queue.put(None)
+                if self._seg_worker is not None:
+                    self._seg_worker.join(timeout=30)
+                # Sentences already typed live can't be taken back; "Undo" would
+                # double them, so it is offered only when nothing went into a field.
+                if self._first_typed or getattr(self, "_buffered", []):
+                    wav = None
+            self._tray.set_title(self._idle_title())
+            self._tray.set_status(self._t("pill.cancelled"))
+            self._busy = False
+            self._begin_cancel_window(wav)
+        elif self._busy and not self._streaming:
+            self._cancel_req = True  # _finish checks it before pasting
+
+    def _begin_cancel_window(self, wav: bytes | None) -> None:
+        if not self._cancel.arm(wav):
+            self._pill_idle()  # under 0.5 s: dropped silently
+            return
+        gen = self._pill(PillState.CANCELLED, ring=1.0, secs_left=int(CANCEL_UNDO_SEC))
+        self._tray.disarm_escape()
+
+        def _countdown() -> None:
+            while self._pill_gen == gen:
+                left = self._cancel.remaining()
+                if left <= 0:
+                    break
+                self._tray.show_pill(
+                    PillState.CANCELLED, ring=left / CANCEL_UNDO_SEC, secs_left=int(left) + 1
+                )
+                time.sleep(0.25)
+            if self._pill_gen == gen:
+                self._cancel.expire()
+                self._pill_idle()
+
+        threading.Thread(target=_countdown, daemon=True).start()
+
+    def _on_pill_action(self, action: str) -> None:
+        rec = self._last.get()
+        if action == "undo":
+            wav = self._cancel.undo()
+            if wav is None or self._busy:
+                return
+            self._busy = True
+            self._cancel_req = False
+            self._paste_target = self._paster.capture_target()
+            self._pill(PillState.RECOGNIZING, sec=int(len(wav) / 32000), progress=None)
+            self._tray.arm_escape(self._on_esc)
+            self._tray.set_title("⏳")
+            threading.Thread(target=self._process_wav, args=(wav,), daemon=True).start()
+        elif action == "paste_again":
+            self._on_paste_last()
+        elif action == "copy":
+            if rec is not None:
+                self._paster.set_clipboard(rec.text)
+            self._pill_idle()
+        elif action == "copy_last":  # tray popover «Copy»: clipboard only, the pill stays as is
+            if rec is not None:
+                self._paster.set_clipboard(rec.text)
+        elif action == "close":
+            self._pill_idle()
+        elif action == "pick_mic":
+            self._tray.open_mic_settings()
+
+    def _onboarding_take(self, text: str) -> bool:
+        """While onboarding step 2 is open the text goes into its field directly."""
+        with contextlib.suppress(Exception):
+            from .backend.settings_window import deliver_onboarding_text
+
+            if deliver_onboarding_text(text):
+                self._last.set(text, "Pysar", inserted=True)
+                self._pill_idle()
+                return True
+        return False
+
+    def _deliver(self, text: str, target, dur: float | None = None) -> bool:
+        """Paste `text`, record it as the last dictation, show the honest outcome."""
+        if self._onboarding_take(text):
+            return True
+        app_name = target.get("name", "?") if isinstance(target, dict) else "?"
+        if self._no_input_field(target):
+            # No active input field: don't fire a blind ⌘V — show the text on a card.
+            with contextlib.suppress(Exception):
+                self._paster.set_clipboard(text)
+            self._last.set(text, app_name, inserted=False)
+            self._tray.disarm_escape()
+            self._pill(PillState.TEXTCARD, text=text)  # stays until closed / next take
+            return False
+        pasted = self._paster.paste_text(text, target)
+        self._last.set(text, app_name, inserted=pasted)
+        self._tray.disarm_escape()
+        if pasted:
+            gen = self._pill(PillState.INSERTED, app=app_name, fly=" ".join(text.split())[:40])
+            self._pill_hide_later(INSERTED_PILL_SEC, gen)
+        else:
+            self._pill(PillState.CLIPBOARD, preview=text.replace("\n", " ")[:120])
+            self._pill_hide_later(15.0, self._pill_gen)
+        return pasted
+
+    def _no_input_field(self, target) -> bool:
+        """True when the take was captured with no focused AX element AND nothing
+        editable is focused now (never guesses on read errors)."""
+        try:
+            if not isinstance(target, dict):
+                return False
+            # 05.12.2026: Finder / стіл / вікно Писаря мають AX-елемент (ax=yes) і
+            # раніше проходили як «є поле» → «Вставлено» без вставки.
+            classify = getattr(self._paster, "classify_focus", None)
+            if classify is not None and classify(target) == "not_text":
+                return True
+            if target.get("ax") is not None:
+                return False
+            return not self._paster.has_editable_focus(target)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _log_dictation(self, text, original, target, lang, inserted, mode) -> None:
+        """Журнал диктовок (history/*.jsonl): текст лишається, поки Льоша сам не
+        видалить. Збій журналу не чіпає диктовку."""
+        try:
+            from . import history
+
+            app_name = target.get("name", "?") if isinstance(target, dict) else "?"
+            active = list(self._settings.get("active_profiles", {}).get(lang, []))
+            history.record_dictation(
+                text, original=original, app=app_name, lang=lang,
+                profiles=active, inserted=inserted, mode=mode,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ history log failed: {e}")
+
+    def _on_hist_set_last(self, text: str) -> None:
+        """З Історії: зробити текст «останньою диктовкою» (⌃⌘V вставить його)."""
+        self._last.set(text, "history", inserted=False)
+
+    def _on_paste_last(self) -> None:
+        """⌃⌘V / menu "Paste again": the last dictation into whatever is focused now."""
+        rec = self._last.get()
+        if rec is None:
+            gen = self._pill(PillState.ERROR, title=self._t("pill.nothingLast"), sub="")
+            self._pill_hide_later(2.0, gen)
+            return
+        self._deliver(rec.text, self._paster.capture_target())
 
     def _maybe_enhance(self, text: str, lang: str) -> str:
         """Post-dictation LLM styling (postprocessor.py) when enabled. Any
@@ -338,21 +632,25 @@ class VoiceTyper:
         self._tray.set_status(self._t("st.enhancing"))
         # The HUD is the only feedback surface the user actually sees mid-flow —
         # the menu status line is invisible until the menu is opened.
-        self._tray.show_hud(self._t("hud.enhancing"), "recognizing")
+        self._pill(PillState.ENHANCING, progress=None)
         preset = self._settings.get("enhance_style", "custom")
-        style = compose_style_prompt(
+        model = self._settings.get("enhance_model", "")
+        # Active profile's enhance block wins; the global preset is the fallback.
+        plan = enhance_plan(
             self._settings["profiles"],
             self._settings["active_profiles"].get(lang, []),
             lang,
-            None if preset == "custom" else preset,
+            preset,
+            model,
         )
-        model = self._settings.get("enhance_model", "")
+        style = plan["style"]
+        # Rule-based self-corrections run BEFORE the LLM (reliable templates only).
+        pre = self_correct.apply_self_corrections(text)
         t0 = time.time()
         result, err = postprocessor.enhance(
-            text, style, model, example=style_example(preset), anchor_hint=style_anchor(preset)
+            pre, style, model, example=plan["example"], anchor_hint=plan["anchor"]
         )
         dur = time.time() - t0
-        self._tray.hide_hud()
         if err:
             print(f"⚠️ enhance failed ({model}, {dur:.1f}s): {err}")
             self._tray.set_status(f"⚠️ {err[:60]}")
@@ -360,6 +658,18 @@ class VoiceTyper:
                 "Pysar", self._t("notif.enhanceFailTitle"), self._t("notif.enhanceFailMsg")
             )
             return text
+        if result:
+            # Code-level safety net: lost negation / invented number / prompt
+            # leak / language switch / absurd length -> paste the ORIGINAL.
+            checked, why = enhance_guard.guard_enhance(
+                text, result, plan["level"], postprocessor.leak_sources(style, plan["example"])
+            )
+            if why:
+                print(f"🛡 enhance rolled back ({model}, level={plan['level']}): {why}")
+                # 04.12: no raw reason code / emoji in the tray; keep the
+                # rule-based self-corrections (safe) instead of the raw text.
+                return pre
+            result = checked
         if result and preset == "emoji":
             # 4B models can't hold the 1–3 emoji limit on long texts however
             # the prompt is phrased — the cap is enforced in code (bench v4–v6).
@@ -388,8 +698,16 @@ class VoiceTyper:
             if wav is None:
                 self._tray.set_status(self._t("st.tooShort"))
                 self._tray.set_title(self._idle_title())
+                self._pill_idle()
                 return
+            self._process_wav(wav)
+        finally:
+            self._busy = False
 
+    def _process_wav(self, wav: bytes) -> None:
+        """Recognize a finished take and deliver it. Also the "Undo" path: the audio
+        of a cancelled take is run through here again."""
+        try:
             # Persist the audio BEFORE transcribing, so a failed/aborted run is
             # recoverable (re-transcribe later instead of re-speaking). Never let
             # a save error break dictation.
@@ -408,13 +726,22 @@ class VoiceTyper:
             text, err = transcribe(wav, mode=self._mode, prompt=prompt)
             dur = time.time() - t0
 
+            if self._cancel_req:  # Esc while recognizing: drop the result, keep the audio
+                self._cancel_req = False
+                self._tray.set_title(self._idle_title())
+                self._busy = False
+                self._begin_cancel_window(wav)
+                return
             if err:
                 self._tray.set_status(f"⚠️ {err[:60]}")
                 self._tray.set_title("⚠️")
+                gen = self._pill(PillState.ERROR, title=err[:60], sub=self._t("pill.error"))
+                self._pill_hide_later(4.0, gen)
                 return
             if not text:
                 self._tray.set_status(self._t("st.silence"))
                 self._tray.set_title(self._idle_title())
+                self._pill_idle()
                 return
 
             # Archive the (audio, text) pair BEFORE enhancing: the dataset must
@@ -422,10 +749,19 @@ class VoiceTyper:
             # voice model trained on mismatched text learns to mispronounce.
             self._save_dataset_pair(text, lang)
 
+            original_text = text
             text = self._maybe_enhance(text, lang)
 
+            if self._cancel_req:  # Esc during the enhance step
+                self._cancel_req = False
+                self._tray.set_title(self._idle_title())
+                self._busy = False
+                self._begin_cancel_window(wav)
+                return
+
             target = getattr(self, "_paste_target", None)
-            pasted = self._paster.paste_text(text, target)
+            pasted = self._deliver(text, target)
+            self._log_dictation(text, original_text, target, lang, pasted, "batch")
             preview = text[:40] + ("…" if len(text) > 40 else "")
             if pasted:
                 # Name the app the text landed in — AX can deliver to a window in
@@ -437,10 +773,9 @@ class VoiceTyper:
                 # Couldn't deliver to the field — the text is on the clipboard.
                 # The menu status line is invisible until the menu is opened, so
                 # raise a real notification too.
+                # (the pill's "Not inserted" toast with buttons is the visible
+                # surface now — _deliver shows it, so no second notification.)
                 self._tray.set_status(self._t("st.inBuffer", preview=preview))
-                self._tray.notify(
-                    "Pysar", self._t("notif.inBufferTitle"), self._t("notif.inBufferMsg")
-                )
             self._tray.set_title(self._idle_title())
         finally:
             self._busy = False
@@ -477,7 +812,6 @@ class VoiceTyper:
         self._seg_worker = threading.Thread(target=self._seg_worker_loop, daemon=True)
         self._seg_worker.start()
         self._recorder.start(on_segment=self._enqueue_segment, on_error=self._on_mic_error)
-        self._tray.show_hud(self._t("hud.listening"), "listening")
 
     def _enqueue_segment(self, seg_wav: bytes) -> None:
         """Recorder thread → worker queue. A None sentinel (from stop) ends the worker."""
@@ -561,8 +895,9 @@ class VoiceTyper:
         it live; if the field is gone (Spotlight, desktop, no text box) hold it on
         the clipboard instead of typing blind into the wrong place. A failed
         segment is logged and skipped — the session stays alive."""
-        self._tray.show_hud(self._t("hud.recognizing"), "recognizing")
         text, err = transcribe(seg_wav, mode=self._mode, prompt=self._stream_prompt(prompt))
+        if self._cancel_req:  # Esc: this segment is dropped, nothing gets typed
+            return
         if err:
             # The server is unreachable mid-take. Surface it *now* — not only at
             # Stop — with a red HUD state and a single push, so the user isn't
@@ -589,6 +924,9 @@ class VoiceTyper:
         self._ctx_tail = f"{self._ctx_tail} {text}".strip()[-self._CTX_TAIL_CHARS :]
         self._take_text.append(text)
 
+        if self._onboarding_take(text):
+            self._first_typed = True
+            return
         target = getattr(self, "_paste_target", None)
         if self._buffer_mode or not self._paster.has_editable_focus(target):
             # No field to type into → latch buffer mode for the rest of the
@@ -608,7 +946,8 @@ class VoiceTyper:
                 )
             self._buffered.append(text)
             self._tray.set_status(self._t("st.buffering", n=len(self._buffered)))
-            self._tray.show_hud(self._t("hud.buffering", n=len(self._buffered)), "buffering")
+            self._pill(PillState.BUFFERING, n=len(self._buffered), progress=None,
+                       live=" ".join(self._buffered))
             return
 
         # First inserted chunk has no leading space; later ones join with one
@@ -619,11 +958,12 @@ class VoiceTyper:
         self._typed_chars += len(chunk)
         preview = text[:40] + ("…" if len(text) > 40 else "")
         self._tray.set_status(self._t("st.streaming", preview=preview))
-        self._tray.show_hud(self._t("hud.listening"), "listening")
+        self._pill(PillState.LISTENING, live=" ".join(self._take_text))
 
     def _on_mic_error(self, msg: str) -> None:
         self._stream_err = msg
         self._tray.set_status(self._t("st.micError"))
+        self._tray.set_state(TrayKind.ERROR, ERR_MIC)
         self._tray.notify("Pysar", self._t("notif.micErrorTitle"), self._t("notif.micErrorMsg"))
 
     def _finish_streaming(self) -> None:
@@ -649,19 +989,32 @@ class VoiceTyper:
             lang = MODES.get(self._mode, MODES[DEFAULT_MODE])["language"]
             self._save_dataset_pair(" ".join(self._take_text), lang)
 
-            self._tray.hide_hud()
-
             # Sentences captured while no field was focused stay on the clipboard;
             # tell the user with a visible notification so the away-portion isn't
             # forgotten (the menu status line is invisible until the menu opens).
             buffered = getattr(self, "_buffered", [])
+            full_text = " ".join(self._take_text)
+            app_name = (
+                self._paste_target.get("name", "?")
+                if isinstance(getattr(self, "_paste_target", None), dict)
+                else "?"
+            )
+            self._tray.disarm_escape()
+            self._log_dictation(
+                full_text, "", getattr(self, "_paste_target", None), lang,
+                bool(self._first_typed and not buffered), "streaming",
+            )
             if buffered:
                 self._paster.set_clipboard(" ".join(buffered))
-                self._tray.notify(
-                    "Pysar",
-                    self._t("notif.bufferTitle"),
-                    self._t("notif.bufferMsg", n=len(buffered)),
-                )
+                self._last.set(full_text, app_name, inserted=False)
+                self._pill(PillState.CLIPBOARD, preview=" ".join(buffered).replace("\n", " ")[:120])
+                self._pill_hide_later(15.0, self._pill_gen)
+            elif self._first_typed:
+                self._last.set(full_text, app_name, inserted=True)
+                gen = self._pill(PillState.INSERTED, app=app_name)
+                self._pill_hide_later(INSERTED_PILL_SEC, gen)
+            else:
+                self._pill_idle()
 
             if self._first_typed:
                 app_name = (
@@ -733,13 +1086,17 @@ class VoiceTyper:
                 on_stop=self._on_island_stop,
             )
         self._transcript_window.set_source_labels(spk_labels)
+        self._transcript_window.set_on_open_text(
+            lambda p: getattr(self._tray, "open_history", lambda _p: None)(p)
+        )
         # Re-pushed each start: the window outlives a language switch.
         self._transcript_window.set_stop_labels(
             self._t("transcript.stop"), self._t("transcript.stopping")
         )
+        self._wire_island(self._transcript_window)
         self._transcript_window.clear()
         self._transcript_window.apply_theme(self._settings.get("ui_theme", "auto"))
-        self._transcript_window.set_on_top(self._settings.get("meeting_on_top", False))
+        self._transcript_window.set_on_top(self._settings.get("meeting_on_top", True))
         self._transcript_window.set_frame(self._settings.get("meeting_island_frame"))
         self._transcript_window.set_opacity(self._settings.get("meeting_island_opacity", 0.92))
         # "Record without the window" — keep the .md autosave, skip the island.
@@ -755,7 +1112,11 @@ class VoiceTyper:
             self._transcript_file = TranscriptFile()
             self._transcript_file.set_source_labels(spk_labels)
             try:
-                self._transcript_file.open()
+                _md = self._transcript_file.open()
+                with contextlib.suppress(Exception):
+                    from .history import mark_live
+
+                    mark_live(Path(_md or self._transcript_file.path))
             except Exception as e:
                 print(f"⚠️ transcript file open failed: {e}")
                 self._transcript_file = None
@@ -1116,6 +1477,87 @@ class VoiceTyper:
         preview = text[:40] + ("…" if len(text) > 40 else "")
         self._tray.set_status(self._t("st.meetingLine", preview=preview))
 
+    def _wire_island(self, win) -> None:
+        """Hand the island its captions and live providers (re-pushed per start:
+        the window outlives a language switch)."""
+        keys = (
+            "text copyAll copied onTop opacity compact collapse meterSys meterMic jump "
+            "silent draining progressMin progressSeg wrapping done voices voices1 "
+            "openText copy reveal close durMin"
+        ).split()
+        win.set_strings({k: self._t(f"transcript.{k}") for k in keys})
+        win.set_status_provider(self._island_status)
+        win.set_on_top_change(self._on_set_meeting_on_top)
+        win.set_on_opacity_change(self._on_set_meeting_opacity)
+        win.set_on_marks_change(self._on_island_marks)
+        with contextlib.suppress(Exception):
+            self._tray.set_levels_provider(self._tray_levels)
+
+    def _island_status(self):
+        """(sys_level, mic_level, silent_seconds|None) — cheap reads, polled ~10x/s."""
+        rec = self._sysrec
+        if rec is None:
+            return 0.0, 0.0, None
+        lv = rec.levels()
+        return lv.get("sys", 0.0), lv.get("mic", 0.0), rec.seconds_since_sound()
+
+    def _tray_levels(self):
+        rec = self._sysrec
+        return rec.levels() if (rec is not None and self._meeting) else None
+
+    def _on_set_meeting_on_top(self, on: bool) -> None:
+        with contextlib.suppress(Exception):
+            self._settings["meeting_on_top"] = bool(on)
+            save_settings(self._settings)
+
+    def _on_island_marks(self, marks: list) -> None:
+        """Write the «important» lines next to the transcript: <stem>.важливе.md.
+        Only clock + label + the line text (already in the transcript)."""
+        tf = self._transcript_file
+        path = tf.path if tf is not None else getattr(self, "_last_transcript_path", None)
+        if not path:
+            return
+        with contextlib.suppress(Exception):
+            out = Path(str(Path(path).with_suffix("")) + ".важливе.md")
+            if not marks:
+                if out.exists():
+                    out.write_text("", encoding="utf-8")
+                return
+            lines = [f"# {self._t('transcript.important')}\n"]
+            for m in marks:
+                lines.append(f"**{m.get('label') or ''} · {m.get('clock') or ''}**\n\n{m.get('text') or ''}\n")
+            out.write_text("\n".join(lines), encoding="utf-8")
+
+    @staticmethod
+    def _queued_minutes(q) -> tuple[float, int]:
+        """(minutes of audio, clip count) still waiting in the meeting queue."""
+        mins, n = 0.0, 0
+        if q is None:
+            return mins, n
+        with contextlib.suppress(Exception):
+            with q.mutex:
+                items = list(q.queue)
+            for it in items:
+                if it is None:
+                    continue
+                n += 1
+                span = it[2] if len(it) > 2 else None
+                if span:
+                    mins += max(0.0, float(span[1]) - float(span[0])) / 60.0
+        return mins, n
+
+    @staticmethod
+    def _count_voices(path) -> int | None:
+        """Number of distinct speakers in a diarized transcript (headings only)."""
+        import re
+
+        try:
+            txt = Path(path).read_text(encoding="utf-8")
+        except Exception:
+            return None
+        names = set(re.findall(r"^\*\*(.+?) · [^*]*\*\*\s*$", txt, flags=re.M))
+        return len(names) or None
+
     _MEETING_DRAIN_TIMEOUT = 60.0  # hard ceiling on how long a stop may block
 
     def _await_drain(self) -> None:
@@ -1133,6 +1575,7 @@ class VoiceTyper:
             return
         deadline = time.monotonic() + self._MEETING_DRAIN_TIMEOUT
         shown = None
+        total_min, total_n = self._queued_minutes(self._meeting_queue)
         while worker.is_alive() and time.monotonic() < deadline:
             worker.join(timeout=0.4)
             q = self._meeting_queue
@@ -1142,6 +1585,14 @@ class VoiceTyper:
                 shown = left
                 with contextlib.suppress(Exception):
                     self._tray.set_status(self._t("st.meetingDraining", n=left))
+                win = self._transcript_window
+                if win is not None and total_n:
+                    with contextlib.suppress(Exception):
+                        left_min, _ = self._queued_minutes(self._meeting_queue)
+                        if total_min > 0:
+                            win.set_progress(max(total_min - left_min, 0.0), total_min, "min")
+                        else:
+                            win.set_progress(max(total_n - left, 0), total_n, "seg")
         if worker.is_alive():
             # Leave it running (it owns the transcript file writes) but stop
             # holding the UI hostage: the menu goes back to a usable state.
@@ -1213,9 +1664,14 @@ class VoiceTyper:
             if self._meeting_queue is not None:
                 self._meeting_queue.put(None)
             self._await_drain()
+            with contextlib.suppress(Exception):
+                from .history import clear_live
+
+                clear_live()  # запис скінчився — Історія більше не каже «Йде запис»
 
             if self._transcript_file is not None:
                 saved_path = str(self._transcript_file.path or "")
+                self._last_transcript_path = saved_path
                 sidecar_path = self._transcript_file.segments_path
                 worker = self._meeting_worker
                 if worker is not None and worker.is_alive():
@@ -1246,9 +1702,12 @@ class VoiceTyper:
                 self._tray.hide_hud()
             if self._transcript_window is not None:
                 with contextlib.suppress(Exception):
-                    self._transcript_window.set_stopping(False)
-                with contextlib.suppress(Exception):
-                    self._transcript_window.hide()  # island shows only while transcribing
+                    if self._transcript_window.is_shown():
+                        # Not hide(): the island turns into the «done» card
+                        # (duration, voice count later, open/copy/reveal).
+                        self._transcript_window.finish(dump_secs or None, None, saved_path or None)
+                    else:
+                        self._transcript_window.set_stopping(False)
             with contextlib.suppress(Exception):
                 self._tray.set_meeting_active(False)
             with contextlib.suppress(Exception):
@@ -1348,7 +1807,7 @@ class VoiceTyper:
                     else self._t("st.diarRunning")
                 )
                 self._tray.set_status(msg)
-                self._tray.show_hud(msg, "recognizing")
+                self._tray.show_hud(msg, "recognizing", icon="thermo" if holding and temp is not None else "voices")
 
         return gate.wait(on_state=state, scope="meeting")
 
@@ -1373,7 +1832,7 @@ class VoiceTyper:
             # Рядок у меню ніхто не бачить, поки меню закрите: 11.09.2026 Льоша
             # 3 хв дивився на «спокійну» іконку й вирішив, що нічого не стартувало.
             with contextlib.suppress(Exception):
-                self._tray.show_hud(self._t("st.diarRunning"), "recognizing")
+                self._tray.show_hud(self._t("st.diarRunning"), "recognizing", icon="voices")
             out = diarize.label_transcript(
                 sidecar,
                 audio,
@@ -1397,6 +1856,14 @@ class VoiceTyper:
                 if not self._recording and not self._meeting:
                     self._tray.hide_hud()
         print(f"🗣 speakers split → {out}")
+        if self._transcript_window is not None:
+            with contextlib.suppress(Exception):
+                turns = None
+                with contextlib.suppress(Exception):
+                    from .history import parse_turns
+
+                    turns = parse_turns(Path(out).read_text(encoding="utf-8"), max_turns=2000)
+                self._transcript_window.set_done_voices(self._count_voices(out), str(out), turns)
         with contextlib.suppress(Exception):
             self._tray.notify(
                 "Pysar", self._t("notif.diarDoneTitle"), self._t("notif.diarDoneMsg", path=str(out))
@@ -1455,6 +1922,7 @@ class VoiceTyper:
         prompt: str,
         original_name: str | None,
         original_language: str | None = None,
+        enhance: dict | str | None = None,
     ) -> tuple[list[dict] | None, str | None]:
         """Add or edit a profile from the Settings-window editor. Returns
         (updated_profiles | None, error). Keeps the active group in sync when a
@@ -1467,9 +1935,14 @@ class VoiceTyper:
             prompt,
             original_name,
             original_language=original_language,
+            enhance=enhance if isinstance(enhance, dict) else None,
         )
         if err:
             return None, err
+        if enhance == "off":  # «свій стиль» вимкнено в картці профілю → вернутись до глобального
+            for p in updated:
+                if p.get("name") == name and (p.get("language") or "uk") == language:
+                    p.pop("enhance", None)
         if original_name and (original_name != name or original_language != language):
             old_group = self._settings["active_profiles"].get(original_language or language, [])
             if original_name in old_group:
@@ -1720,6 +2193,13 @@ class VoiceTyper:
     def _on_set_meeting_hidden(self, on: bool) -> None:
         self._settings["meeting_hidden"] = bool(on)
         save_settings(self._settings)
+        # Live: flip the island right now, even in the middle of a recording.
+        win = self._transcript_window
+        if win is not None and self._meeting and not self._meeting_stopping:
+            if on:
+                win.hide()
+            elif not win.is_shown():
+                win.show(self._t("transcript.title"), since=getattr(self._tray, "_meeting_since", None))
 
     def _on_set_meeting_opacity(self, value: float) -> None:
         with contextlib.suppress(Exception):
@@ -1871,8 +2351,22 @@ class VoiceTyper:
     def _check_whisper(self) -> None:
         time.sleep(0.5)
         if not is_alive():
-            self._tray.set_status(self._t("st.whisperDown"))
+            # title first, then the explicit state: the latest write wins in the tray
             self._tray.set_title("⚠️")
+            self._tray.set_status(self._t("st.whisperDown"))
+            self._tray.set_state(TrayKind.ERROR, ERR_WHISPER)
+
+    def _on_start_whisper(self) -> None:
+        """Popover button «Start recognition»: bring the server up, show progress."""
+        self._tray.set_state(TrayKind.STARTING)
+        ok = server.ensure_running()
+        if ok:
+            self._tray.set_title(self._idle_title())
+            self._tray.set_status(self._t("tray.ready"))
+        else:
+            self._tray.set_title("⚠️")
+            self._tray.set_status(self._t("st.whisperDown"))
+            self._tray.set_state(TrayKind.ERROR, ERR_WHISPER)
 
     def _prefetch_diar(self) -> None:
         """Докачати рушій і моделі розділення спікерів мовчки, до першої зустрічі.
@@ -1905,6 +2399,7 @@ class VoiceTyper:
 
         def _go() -> None:
             self._tray.set_status(self._t("st.whisperStarting"))
+            self._tray.set_state(TrayKind.STARTING)
             server.ensure_running()
 
         threading.Thread(target=_go, daemon=True).start()

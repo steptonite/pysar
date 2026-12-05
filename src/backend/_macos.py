@@ -6,6 +6,7 @@
 """
 
 import contextlib
+import os
 import subprocess
 import threading
 import time
@@ -25,10 +26,12 @@ from ..config import (
     MODE_SHORTCUTS,
     MODES,
     MODIFIER_KEYCODES,
+    PASTE_LAST_HOTKEY,
+    PASTE_VERIFY_AX,
     binding_label,
     set_hotkey_label,
 )
-from ..i18n import strings, t
+from ..i18n import strings, strip_emoji, t
 from ..profiles import (
     PROMPT_TOKEN_BUDGET,
     STYLE_PRESETS,
@@ -37,7 +40,16 @@ from ..profiles import (
     compose_prompt,
     meta_prompt,
 )
-from . import _permissions
+from ..tray_state import (
+    LANG_SHORT,
+    SnapshotInputs,
+    TrayKind,
+    TrayState,
+    build_snapshot,
+    kind_from_legacy,
+    state_from_pill,
+)
+from . import _permissions, tray_popover
 
 
 def login_item_status() -> str | None:
@@ -139,6 +151,35 @@ def _mod_masks() -> dict[str, int]:
     }
 
 
+
+def _status_icon_name(title: str) -> str:
+    from ..config import STATUS_ICON_DEFAULT, STATUS_ICON_FILES
+
+    t = (title or "").strip()
+    for glyph, name in STATUS_ICON_FILES.items():
+        if t.startswith(glyph):
+            return name
+    return STATUS_ICON_DEFAULT
+
+
+def _mono_flag_path(title: str) -> str | None:
+    """Path of the mono template PNG for a language-flag title, else None."""
+    from pathlib import Path
+
+    from ..config import MODE_ICONS
+
+    for code, glyph in MODE_ICONS.items():
+        if glyph == title:
+            # 04.12 Льоша: моно-прапори «не відрізняються, нема впізнаваності»
+            # (fr=it, de≈es≈th) → у смузі меню кольоровий чип, як у пігулці.
+            for sub in ("flags", "flags_mono"):
+                p = Path(__file__).resolve().parent / sub / f"{code}.png"
+                if p.exists():
+                    return str(p)
+            return None
+    return None
+
+
 class HotkeyListener:
     """Global hotkey dispatch via a listen-only CGEventTap.
 
@@ -167,6 +208,7 @@ class HotkeyListener:
         self._on_toggle: Callable[[], None] | None = None
         self._on_mode: Callable[[str], None] | None = None
         self._on_set: Callable[[int], None] | None = None
+        self._on_paste_last: Callable[[], None] | None = None
         self._capture: Callable[[dict], None] | None = None
         self._cap_pending: int | None = None  # a bare modifier seen down, awaiting up
         self._flag_bindings: list[dict] = []  # bare caps/modifier bindings
@@ -195,6 +237,8 @@ class HotkeyListener:
                 {"action": h["action"], "keycode": h["keycode"], "mods": h.get("mods", [])}
                 for h in (set_hotkeys or [])
             ]
+            # ⌃⌘V "paste the last dictation again" — one fixed combo from config.
+            + [{"action": "__paste_last__", **PASTE_LAST_HOTKEY}]
         )
         for b in raw:
             kc, mods = b["keycode"], list(b.get("mods") or [])
@@ -244,10 +288,12 @@ class HotkeyListener:
         on_toggle: Callable[[], None],
         on_mode: Callable[[str], None] | None = None,
         on_set: Callable[[int], None] | None = None,
+        on_paste_last: Callable[[], None] | None = None,
     ) -> None:
         self._on_toggle = on_toggle
         self._on_mode = on_mode
         self._on_set = on_set
+        self._on_paste_last = on_paste_last
 
         # Gate on the TCC verdict, not on tap creation: with Accessibility
         # granted CGEventTapCreate succeeds even while Input Monitoring is
@@ -288,6 +334,9 @@ class HotkeyListener:
         if action == "__toggle__":
             if self._on_toggle:
                 self._on_toggle()
+        elif action == "__paste_last__":
+            if self._on_paste_last:
+                threading.Thread(target=self._on_paste_last, daemon=True).start()
         elif action.startswith("set:"):
             if self._on_set:
                 self._on_set(int(action[4:]))
@@ -400,6 +449,9 @@ def _utf16_slices(text: str, size: int):
 
 
 class Paster:
+    # Verdict of the last Cmd+V ("inserted" / "failed" / "unknown"), see paste_text.
+    last_verdict = "unknown"
+
     """Delivers dictated text where it was started.
 
     Two strategies, in order:
@@ -543,6 +595,17 @@ class Paster:
         return False
 
     @staticmethod
+    def _ax_value(element) -> str | None:
+        """Current AXValue of a field, or None when it can't be read."""
+        try:
+            from ApplicationServices import AXUIElementCopyAttributeValue, kAXValueAttribute
+
+            err, v = AXUIElementCopyAttributeValue(element, kAXValueAttribute, None)
+            return v if err == 0 and isinstance(v, str) else None
+        except Exception:
+            return None
+
+    @staticmethod
     def _frontmost_pid():
         """PID of the app frontmost right now, or None. Used to verify focus
         actually returned to the dictation target before we fire Cmd+V."""
@@ -665,6 +728,17 @@ class Paster:
         # an empty field. The "beeps with nowhere to paste" bug stays open; the
         # fix must be proven against a real focus reading first.
         log("paste_text: pasting via Cmd+V")
+        self.last_verdict = "unknown"
+        # Honest paste (04.12.2026): read the focused field's value before and after
+        # ⌘V. Only a *readable and unchanged* field counts as a failed paste — an
+        # unreadable one (Electron, terminals) is "unknown" and treated as inserted,
+        # per the 07.08 rule above (never send a whole take to the clipboard on no
+        # evidence). Switch: config.PASTE_VERIFY_AX.
+        verify_el, before = None, None
+        if PASTE_VERIFY_AX and ax is not None and app is not None:
+            with contextlib.suppress(Exception):
+                verify_el = self._capture_focused_ax(app)
+                before = self._ax_value(verify_el) if verify_el is not None else None
 
         # Don't paste until our text is actually on the clipboard. Under memory
         # pressure (8 GB + Resolve/PS) the pbcopy write lags, and pressing Cmd+V
@@ -676,6 +750,20 @@ class Paster:
             time.sleep(0.02)
 
         self._press_cmd_v()
+
+        if before is not None:
+            from ..pill import judge_paste
+
+            after = before
+            for _ in range(30):  # up to ~0.6 s for the field to reflect the paste
+                time.sleep(0.02)
+                after = self._ax_value(verify_el)
+                if after is not None and after != before:
+                    break
+            self.last_verdict = judge_paste(before, after, text)
+            log(f"paste_text: verdict={self.last_verdict}")
+            if self.last_verdict == "failed":
+                return False  # text stays on the clipboard; caller shows the toast
 
         # Restore the previous clipboard only after the front app has had time to
         # read the paste; restoring too early swaps the old text back in before
@@ -792,12 +880,53 @@ class Paster:
         if start_app is not None:
             with contextlib.suppress(Exception):
                 if front.processIdentifier() == start_app.processIdentifier():
-                    return True
+                    # Finder / власне вікно Писаря — не «довіряти»: там поля нема (05.12).
+                    return Paster.classify_focus(target) != "not_text"
         el = Paster._capture_focused_ax(front)
         if el is None:
             log("has_editable_focus: no focused element → no field")
             return False
         return Paster._is_editable(el)
+
+    @staticmethod
+    def classify_focus(target=None) -> str:
+        """«text» | «not_text» | «unknown»: чи є куди вставляти в застосунку-цілі
+        (Finder, стіл, власне вікно Писаря → «not_text»). Ніколи не кидає."""
+        from ..logsetup import log
+        from ..pill import classify_focus as _classify
+
+        try:
+            app = target.get("app") if isinstance(target, dict) else target
+            if app is None:
+                return "unknown"
+            bundle = None
+            with contextlib.suppress(Exception):
+                bundle = str(app.bundleIdentifier() or "")
+            is_self = False
+            with contextlib.suppress(Exception):
+                is_self = int(app.processIdentifier()) == os.getpid()
+            role, writable = None, False
+            if not is_self:  # AX власного процесу з тла може зависнути — не питаємо
+                el = Paster._capture_focused_ax(app)
+                if el is not None:
+                    from ApplicationServices import (
+                        AXUIElementCopyAttributeValue,
+                        AXUIElementIsAttributeSettable,
+                        kAXRoleAttribute,
+                        kAXSelectedTextAttribute,
+                        kAXValueAttribute,
+                    )
+
+                    _, role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute, None)
+                    _, sel = AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute, None)
+                    _, val = AXUIElementIsAttributeSettable(el, kAXValueAttribute, None)
+                    writable = bool(sel) or bool(val)
+            verdict = _classify(bundle, is_self, role, writable)
+            log(f"classify_focus: app={bundle} self={is_self} role={role} writable={writable} → {verdict}")
+            return verdict
+        except Exception as e:  # noqa: BLE001
+            log(f"classify_focus: {e}")
+            return "unknown"
 
     @staticmethod
     def _is_editable(element) -> bool:
@@ -934,6 +1063,11 @@ class Tray:
         on_set_enhance_style: Callable[[str], None] | None = None,
         enhance_status_provider: Callable[[], dict] | None = None,
         on_set_transcripts_dir: Callable[[str], None] | None = None,
+        on_hist_set_last: Callable[[str], None] | None = None,
+        on_paste_last: Callable[[], None] | None = None,
+        on_pill_action: Callable[[str], None] | None = None,
+        last_provider: Callable[[], object] | None = None,
+        on_start_whisper: Callable[[], None] | None = None,
     ):
         # Name the app *before* rumps builds NSApplication below — AppKit reads
         # the bundle/process name once, when the main menu is first created, so a
@@ -1043,6 +1177,7 @@ class Tray:
         # the cached answer to every later push.
         self._enhance_status_cache: dict | None = None
         self._on_set_transcripts_dir = on_set_transcripts_dir
+        self._on_hist_set_last = on_hist_set_last
         self._settings_window = None  # built lazily on first open
         # File-transcription queue (Settings → "Transcribe a file"). Lives on
         # the app object so it keeps running with the settings window closed.
@@ -1062,6 +1197,16 @@ class Tray:
         self._ft_last_push = 0.0  # progress → UI push throttle (1 Hz)
         self._ft_last_state = "idle"  # queue state at the last UI push
         self._hud = None  # streaming status overlay, built lazily on first show
+        self._on_paste_last = on_paste_last
+        self._on_pill_action = on_pill_action
+        self._esc = None  # EscMonitor, armed only while a take is alive
+        self._popover = None  # tray popover (tray_popover.py); None → classic rumps menu
+        # Tray v4 state — the ONE source of truth for the popover hero (tray_state.py).
+        self._tstate = TrayState()
+        self._meeting_mode = "idle"  # idle | active | stopping
+        self._meeting_since: float | None = None
+        self._last_provider = last_provider  # () -> pill.LastDictation | None
+        self._on_start_whisper = on_start_whisper
         self._wake_obs = None  # retained NSWorkspace wake-notification token
 
         self._app = rumps.App("🎙", quit_button=self._t("tray.quit"))
@@ -1099,6 +1244,14 @@ class Tray:
         self._populate_profiles_menu()
 
         self._settings_item = rumps.MenuItem(self._t("tray.settings"), callback=self._open_settings)
+        # Temporary home of "paste again" until the v4 tray (04.12.2026).
+        self._paste_last_item = rumps.MenuItem(
+            self._t(
+                "tray.pasteLast",
+                keys=binding_label(PASTE_LAST_HOTKEY["keycode"], PASTE_LAST_HOTKEY["mods"]),
+            ),
+            callback=self._paste_last_clicked,
+        )
 
         # "Transcribe everything" — a separate on/off capture of system audio + mic
         # into a live transcript window (meetings, calls), independent of dictation.
@@ -1114,6 +1267,7 @@ class Tray:
             self._lang_submenu,
             self._profiles_submenu,
             self._meeting_item,
+            self._paste_last_item,
             self._settings_item,
             None,
         ]
@@ -1121,6 +1275,10 @@ class Tray:
     def _t(self, key: str, **kw) -> str:
         """Localized UI string in the current app language (see i18n.py)."""
         return t(self._ui_lang, key, **kw)
+
+    def _paste_last_clicked(self, _sender) -> None:
+        if self._on_paste_last:
+            threading.Thread(target=self._on_paste_last, daemon=True).start()
 
     # ── Transcribe everything ─────────────────────────────────────────────────
     def _toggle_meeting(self, _sender) -> None:
@@ -1146,8 +1304,22 @@ class Tray:
                 # the item says Stop/Stopping and must not be overwritten.
                 if self._meeting_item is not None and self._meeting_item.state == 0:
                     self._meeting_item.title = self._meeting_start_title()
+            self._push_popover()
 
         AppHelper.callAfter(_do)
+
+    def set_levels_provider(self, fn) -> None:
+        """``fn() -> {"sys": 0..1, "mic": 0..1} | None`` for the tray snapshot."""
+        self._levels_provider = fn
+
+    def _meeting_levels_for_tray(self):
+        fn = getattr(self, "_levels_provider", None)
+        if fn is None:
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
 
     def set_meeting_active(self, active: bool) -> None:
         """Reflect capture on/off in the menu — checkmark + Start/Stop label.
@@ -1160,11 +1332,14 @@ class Tray:
         with a screenshot showing exactly that split."""
 
         def _do() -> None:
+            self._meeting_mode = "active" if active else "idle"
+            self._meeting_since = time.time() if active else None
             with contextlib.suppress(Exception):
                 self._meeting_item.state = 1 if active else 0
                 self._meeting_item.title = (
                     self._t("tray.meetingStop") if active else self._meeting_start_title()
                 )
+            self._push_popover()
 
         AppHelper.callAfter(_do)
 
@@ -1177,9 +1352,11 @@ class Tray:
         order, so a stop that immediately follows still lands after this one."""
 
         def _do() -> None:
+            self._meeting_mode = "stopping"
             with contextlib.suppress(Exception):
                 self._meeting_item.state = -1  # mixed: neither on nor off
                 self._meeting_item.title = self._t("tray.meetingStopping")
+            self._push_popover()
 
         AppHelper.callAfter(_do)
 
@@ -1188,6 +1365,18 @@ class Tray:
         """'Edit in Settings…' from the profile submenu — jump straight to the
         Profiles screen instead of landing wherever the window was last left."""
         self._open_settings(_sender, screen="profiles")
+
+    def open_history(self, path: str | None = None) -> None:
+        """«Відкрити текст» з острова: Історія Писаря, картка цього транскрипту.
+        Якщо вікно ще без show_history — просто Історія (без мініредактора)."""
+        self._open_settings(None, screen="hist")
+        win = self._settings_window
+        fn = getattr(win, "show_history", None) if win is not None else None
+        if fn is not None and path:
+            try:
+                fn(path)
+            except Exception as e:
+                print(f"⚠️ show_history failed: {e}")
 
     def _open_settings(self, _sender, screen: str | None = None) -> None:
         """Open the WKWebView settings panel (built lazily on first use)."""
@@ -1223,6 +1412,7 @@ class Tray:
                         "set_meeting_mic": self._set_meeting_mic,
                         "set_meeting_save": self._set_meeting_save,
                         "set_meeting_keep": self._set_meeting_keep,
+                        **({"hist_set_last": self._on_hist_set_last} if self._on_hist_set_last else {}),
                         "set_meeting_on_top": self._set_meeting_on_top,
                         "set_meeting_lang": self._set_meeting_lang,
                         "set_meeting_prompt": self._set_meeting_prompt,
@@ -1449,6 +1639,7 @@ class Tray:
 
     def _set_theme(self, theme: str) -> None:
         self._ui_theme = theme if theme in ("auto", "light", "dark") else "auto"
+        self._push_popover()
         if self._on_set_theme:
             self._on_set_theme(self._ui_theme)
         if self._settings_window is not None:
@@ -1864,12 +2055,14 @@ class Tray:
             return
         original = value.get("original") or None
         original_lang = value.get("originalLanguage") or None
+        extra = [value["enhance"]] if value.get("enhance") is not None else []
         updated, err = self._on_save_profile(
             value.get("name", ""),
             value.get("language", "uk"),
             value.get("prompt", ""),
             original,
             original_lang,
+            *extra,
         )
         if err:
             rumps.notification("Pysar", self._t("notif.cantSaveProfile"), err)
@@ -1944,6 +2137,7 @@ class Tray:
         with contextlib.suppress(Exception):
             if self._app.quit_button is not None:
                 self._app.quit_button.title = self._t("tray.quit")
+        self._push_popover()
         self._refresh_settings_window()
 
     def _capture_hotkey(self, slot: str) -> None:
@@ -2004,6 +2198,7 @@ class Tray:
         self._hint.title = self._t(
             "tray.hotkey", label=binding_label(hotkey["keycode"], hotkey["mods"])
         )
+        self._push_popover()
         self._refresh_settings_window()
 
     def _lang_hotkeys_state(self) -> list[dict]:
@@ -2084,6 +2279,7 @@ class Tray:
         sub.add(
             rumps.MenuItem(self._t("tray.editInSettings"), callback=self._open_settings_to_profiles)
         )
+        self._push_popover()
 
     def _refresh_budget(self) -> None:
         lang = self._lang()
@@ -2108,39 +2304,153 @@ class Tray:
             self._refresh_budget()
             if self._on_toggle_profile:
                 self._on_toggle_profile(name, lang, now_on)
+            self._push_popover()
 
         return _cb
 
     def _refresh_checkmarks(self) -> None:
         for code, item in self._mode_items.items():
             item.state = 1 if code == self._current else 0
+        self._push_popover()
 
     # NSStatusItem / NSMenuItem must be mutated on the main thread or AppKit
     # raises NSException → SIGABRT. Our callers (CGEventTap CFRunLoop, the
     # _finish daemon thread, the whisper health check) live on background
     # threads, so we hop to main via AppHelper.callAfter.
 
+    def _apply_status_glyph(self, title: str) -> None:
+        """Menu-bar glyph (04.12.2026): a language flag emoji becomes a mono
+        template PNG (backend/flags_mono, 18 pt @1x/@2x, tinted by macOS for
+        light/dark); every other title (recording, busy, warning...) stays an
+        emoji and clears the image."""
+        path = _mono_flag_path(title)
+        self._title_raw = title
+        if path is not None:
+            try:
+                # colored chip is not a template; mono fallback is
+                self._app._template = "/flags_mono/" in path  # before icon: rumps tints at load time
+                self._app.icon = path
+                with contextlib.suppress(Exception):
+                    self._app._icon_nsimage.setSize_((18.0, 18.0))  # rumps default is 20
+                self._app.title = None
+                return
+            except Exception as e:  # fall back to the emoji, never break the tray
+                print(f"⚠️ mono flag icon failed: {e}")
+        # non-flag state: template PNG, never an emoji in the menu bar
+        name = _status_icon_name(title)
+        self._title_raw = title
+        try:
+            from pathlib import Path
+
+            d = Path(__file__).resolve().parent / "status_icons"
+            self._app._template = True
+            self._app.icon = str(d / f"{name}.png")
+            with contextlib.suppress(Exception):
+                self._app._icon_nsimage.setSize_((18.0, 18.0))
+            self._app.title = None
+        except Exception as e:  # last resort: empty title, never an emoji
+            print(f"⚠️ status icon failed: {e}")
+            self._app.title = ""
+
     def set_title(self, title: str) -> None:
-        AppHelper.callAfter(setattr, self._app, "title", title)
+        def _do() -> None:
+            self._apply_status_glyph(title)
+            self._tstate = kind_from_legacy(title, str(self._status.title or ""), self._meeting_mode)
+            self._push_popover()
+
+        AppHelper.callAfter(_do)
 
     def set_status(self, text: str) -> None:
-        AppHelper.callAfter(setattr, self._status, "title", text)
+        def _do() -> None:
+            self._status.title = strip_emoji(text)
+            self._tstate = kind_from_legacy(getattr(self, "_title_raw", "") or str(self._app.title or ""), text, self._meeting_mode)
+            self._push_popover()
 
-    def show_hud(self, text: str, state: str = "listening") -> None:
-        """Show/update the floating streaming-status overlay, anchored under our
-        own menu-bar icon so it visually drops out of it. Built lazily on the main
-        thread; any AppKit failure is swallowed so a missing overlay never breaks
-        dictation."""
+        AppHelper.callAfter(_do)
+
+    def _hud_obj(self):
+        if self._hud is None:
+            from ._hud import StatusHUD
+
+            self._hud = StatusHUD()
+            self._hud.set_action_handler(self._pill_action)
+        return self._hud
+
+    def _pill_action(self, action: str) -> None:
+        if self._on_pill_action:
+            with contextlib.suppress(Exception):
+                self._on_pill_action(action)
+
+    def show_hud(self, text: str, state: str = "listening", icon=None) -> None:
+        """Legacy entry: show a status string in the pill. The pill is built lazily
+        on the main thread; any AppKit failure is swallowed so a missing overlay
+        never breaks dictation."""
 
         def _do() -> None:
             with contextlib.suppress(Exception):
-                if self._hud is None:
-                    from ._hud import StatusHUD
-
-                    self._hud = StatusHUD()
-                self._hud.show(text, self._ui_theme, state, self._status_item_frame())
+                hud = self._hud_obj()
+                hud.set_context(ui_lang=self._ui_lang)
+                hud.show(strip_emoji(text), self._ui_theme, state, None, icon=icon)
 
         AppHelper.callAfter(_do)
+
+    def show_pill(self, state, **ctx) -> None:
+        """Show/update the dictation pill in an explicit PillState (see pill.py)."""
+
+        def _do() -> None:
+            with contextlib.suppress(Exception):
+                self._tstate = state_from_pill(state, self._tstate, **ctx)
+                self._push_popover()
+            with contextlib.suppress(Exception):
+                self._hud_obj().show_pill(state, self._ui_theme, self._ui_lang, **ctx)
+
+        AppHelper.callAfter(_do)
+
+    def set_state(self, kind, code: str = "", text: str = "") -> None:
+        """Explicit tray state (tray_state.TrayKind) — for writers that know exactly
+        what is going on (whisper down, mic error) instead of a status string."""
+
+        def _do() -> None:
+            k = TrayKind(kind)
+            self._tstate = TrayState(k, code, text, time.time() if k is TrayKind.RECORDING else None)
+            self._push_popover()
+
+        AppHelper.callAfter(_do)
+
+    def pill_level(self, level: float, elapsed: float) -> None:
+        """~10 Hz while recording: bars + timer."""
+
+        def _do() -> None:
+            with contextlib.suppress(Exception):
+                if self._hud is not None:
+                    self._hud.push_level(level, elapsed, self._ui_lang, self._ui_theme)
+
+        AppHelper.callAfter(_do)
+
+    def arm_escape(self, callback) -> None:
+        """Esc cancels the take — monitor exists only while a take is alive."""
+
+        def _do() -> None:
+            with contextlib.suppress(Exception):
+                if self._esc is None:
+                    from ._hud import EscMonitor
+
+                    self._esc = EscMonitor()
+                self._esc.arm(callback)
+
+        AppHelper.callAfter(_do)
+
+    def disarm_escape(self) -> None:
+        def _do() -> None:
+            with contextlib.suppress(Exception):
+                if self._esc is not None:
+                    self._esc.disarm()
+
+        AppHelper.callAfter(_do)
+
+    def open_mic_settings(self) -> None:
+        """"Choose microphone" button on the silent-mic pill."""
+        AppHelper.callAfter(self._open_settings, None)
 
     def _status_item_frame(self):
         """Screen frame (x, y, w, h) of our status-bar button, so the HUD can
@@ -2189,13 +2499,218 @@ class Tray:
         for the can't-paste fallback so the user knows the text is on the
         clipboard awaiting a manual ⌘V."""
         with contextlib.suppress(Exception):
-            AppHelper.callAfter(rumps.notification, title, subtitle, message)
+            AppHelper.callAfter(
+                rumps.notification, strip_emoji(title), strip_emoji(subtitle), strip_emoji(message)
+            )
 
     def set_current_mode(self, code: str) -> None:
         self._current = code
         AppHelper.callAfter(self._refresh_checkmarks)
         # Language changed → swap the visible profile group (and its budget meter).
         AppHelper.callAfter(self._populate_profiles_menu, True)
+
+    # ── Tray popover ──────────────────────────────────────────────────────────
+    # Everything below only ADDS a front-end; the rumps menu above stays built
+    # and is what the user gets when the popover is off or fails to install.
+    def _install_popover(self) -> None:
+        with contextlib.suppress(Exception):
+            pop = tray_popover.TrayPopover(self._popover_handlers(), self._popover_state)
+            if pop.install(self._app._nsapp.nsstatusitem):
+                self._popover = pop
+
+    def _push_popover(self) -> None:
+        """Refresh the page — only while it is on screen (it re-reads the state
+        when it opens). Callers are on the main thread already."""
+        pop = getattr(self, "_popover", None)
+        if pop is not None and pop.is_shown():
+            with contextlib.suppress(Exception):
+                pop.push()
+
+    def _popover_handlers(self) -> dict:
+        """JSON actions from the page → the SAME handlers the menu items use."""
+
+        def _close() -> None:
+            if self._popover is not None:
+                self._popover.close()
+
+        def _after_close(fn) -> None:
+            """Close the popover, give the focus back to the app the user was in
+            (we activated ourselves when it opened), then run `fn` off the main
+            thread: a paste must land in THAT app, not in Pysar."""
+            _close()
+            with contextlib.suppress(Exception):
+                from AppKit import NSApp
+
+                NSApp().deactivate()
+            if fn is not None:
+                threading.Timer(0.3, fn).start()
+
+        def _meeting() -> None:
+            _close()
+            self._toggle_meeting(None)
+
+        def _mode(code) -> None:
+            if code in self._mode_items:
+                self._make_callback(code)(None)
+                self._push_popover()
+
+        def _profile(name) -> None:
+            if name in self._profile_items:
+                self._make_profile_callback(name)(None)
+
+        def _settings() -> None:
+            _close()
+            self._open_settings(None)
+
+        def _profiles_screen() -> None:
+            _close()
+            self._open_settings_to_profiles(None)
+
+        def _quit() -> None:
+            _close()
+            rumps.quit_application()
+
+        def _paste_again() -> None:
+            _after_close(self._on_paste_last)
+
+        def _copy_last() -> None:
+            rec = self._last_provider() if self._last_provider else None
+            if rec is not None and getattr(rec, "text", ""):
+                with contextlib.suppress(Exception):
+                    from AppKit import NSPasteboard, NSPasteboardTypeString
+
+                    pb = NSPasteboard.generalPasteboard()
+                    pb.clearContents()
+                    pb.setString_forType_(rec.text, NSPasteboardTypeString)
+
+        def _toggle_island() -> None:
+            self._set_meeting_hidden(not self._meeting_hidden)
+            self._push_popover()
+
+        def _start_whisper() -> None:
+            if self._on_start_whisper:
+                threading.Thread(target=self._on_start_whisper, daemon=True).start()
+
+        def _pick_mic() -> None:
+            _close()
+            self.open_mic_settings()
+
+        def _set_mic(name) -> None:
+            self._set_mic(name or None)
+            self._push_popover()
+
+        def _toggle(value) -> None:
+            key, on = value.get("key"), bool(value.get("on"))
+            if key == "enhance":
+                self._set_enhance_enabled(on)
+            elif key == "streaming":
+                self._set_dictation_mode("streaming" if on else "batch")
+            elif key == "save":
+                self._set_save(on)
+            elif key == "diarize":
+                self._set_meeting_diarize(on)
+            elif key == "meetMic":
+                self._set_meeting_mic(on)
+            self._push_popover()
+
+        return {
+            "ready": lambda: self._popover.push(),
+            "fit": lambda h: self._popover.fit(h),
+            "close": _close,
+            "toggle_meeting": _meeting,
+            "set_mode": _mode,
+            "toggle_profile": _profile,
+            "edit_profiles": _profiles_screen,
+            "open_settings": _settings,
+            "quit": _quit,
+            "paste_again": _paste_again,
+            "copy_last": _copy_last,
+            "toggle_island": _toggle_island,
+            "start_whisper": _start_whisper,
+            "pick_mic": _pick_mic,
+            "set_mic": _set_mic,
+            "set_toggle": _toggle,
+        }
+
+    def _popover_state(self) -> dict:
+        """Snapshot for window.pysarState(): the explicit tray state plus what the
+        page shows for it, in the current UI language (see tray_state.build_snapshot)."""
+        lang = self._lang()
+        active = self._active_by_lang.get(lang, set())
+        used, budget = budget_usage(self._profiles, list(active), lang)
+        keys = {h["action"]: h["label"] for h in self._lang_hotkeys_state() if h["assigned"]}
+        langs = [
+            {
+                "code": code,
+                "label": self._popover_lang_name(code),
+                "short": LANG_SHORT.get(code, code),
+                "key": keys.get(code, ""),
+                "on": code == self._current,
+                "fav": code in keys,
+            }
+            for code, _ in self._modes
+        ]
+        items = [
+            {"name": p.get("name", ""), "on": p.get("name", "") in active}
+            for p in self._profiles
+            if p.get("language", "") == lang
+        ]
+        rec = None
+        with contextlib.suppress(Exception):
+            rec = self._last_provider() if self._last_provider else None
+        since = self._meeting_since
+        shortcuts = [{"key": k, "name": self._popover_lang_name(a)} for a, k in keys.items()]
+        shortcuts.append(
+            {
+                "key": binding_label(PASTE_LAST_HOTKEY["keycode"], PASTE_LAST_HOTKEY["mods"]),
+                "name": self._t("pop.pasteAgainKey"),
+            }
+        )
+        tr = {k[4:]: v for k, v in strings(self._ui_lang).items() if k.startswith("pop.")}
+        tr["editInSettings"] = self._t("tray.editInSettings")
+        tr["quit"] = self._t("tray.quit")
+        tr["settings"] = self._t("pop.settings")
+        return build_snapshot(
+            SnapshotInputs(
+                state=self._tstate,
+                meeting_mode=self._meeting_mode,
+                meeting_elapsed=(time.time() - since) if since else None,
+                meeting_levels=self._meeting_levels_for_tray(),
+                meeting_mic=bool(self._meeting_capture_mic),
+                meeting_hidden=bool(self._meeting_hidden),
+                last=rec,
+                hotkey=binding_label(self._hotkey["keycode"], self._hotkey["mods"]),
+                langs=langs,
+                profiles={
+                    "items": items,
+                    "used": used,
+                    "budget": budget,
+                    "over": used > budget,
+                    "none": self._t("tray.noProfiles", lang=lang),
+                },
+                mics=list(self._mics),
+                current_mic=self._current_mic,
+                toggles={
+                    "enhance": bool(self._enhance_enabled),
+                    "streaming": self._dictation_mode == "streaming",
+                    "save": bool(self._save_recordings),
+                    "diarize": bool(self._meeting_diarize),
+                    "meetMic": bool(self._meeting_capture_mic),
+                },
+                shortcuts=shortcuts,
+                theme=self._ui_theme,
+                ui=self._ui_lang,
+                t=tr,
+            )
+        )
+
+    def _popover_lang_name(self, code: str) -> str:
+        """Language name without the flag emoji (the popover grid is plain text)."""
+        if code in ("auto", "translate"):
+            return self._t("pop." + code)
+        label = MODE_LABELS.get(code, code)
+        head, _, tail = label.partition(" ")
+        return tail or head
 
     def run(self) -> None:
         # When run as a bare python process (dev) the Dock/⌘-Tab name is "Python"
@@ -2204,6 +2719,11 @@ class Tray:
         self._brand_app()
         # Rebuild the status pill after sleep/wake (stale window backing).
         self._install_wake_observer()
+        # Tray popover instead of the rumps menu (flag in config.TRAY_POPOVER).
+        # The status item exists only after rumps' initializeStatusBar, so install
+        # from its before_start event; any failure leaves the classic menu.
+        if tray_popover.enabled():
+            rumps.events.before_start.register(self._install_popover)
         # Hide the Dock icon — this is a menu-bar agent, not a windowed app.
         # NSApplicationActivationPolicyAccessory (= 1) keeps the status-bar item
         # alive while removing the Dock tile and the ⌘-Tab entry.

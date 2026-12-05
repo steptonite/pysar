@@ -23,6 +23,8 @@ that's how "switch language" and "which profiles apply" stay coherent.
 import json
 import re
 
+from . import config
+
 # whisper keeps only the last n_text_ctx/2 = 224 prompt tokens. Stay under it so
 # nothing the user selected gets silently dropped from the *front*.
 PROMPT_TOKEN_BUDGET = 224
@@ -416,6 +418,137 @@ def budget_usage(profiles: list[dict], active_names: list[str], language: str) -
     return used, PROMPT_TOKEN_BUDGET
 
 
+_ENH_EXAMPLES_MAX = 3
+_ENH_LIST_MAX = 30
+_LEVEL_PROMPTS = {
+    "punct": (
+        "Розстав лише пунктуацію, великі літери та абзаци. Жодного слова не додавай, "
+        "не видаляй і не заміняй. Мова оригіналу лишається."
+    ),
+    "clean": (
+        "Прибери слова-паразити, повтори й обірвані початки. НІКОЛИ не прибирай "
+        "заперечень (не, ні, ніколи, not, never, n't) і не змінюй чисел та дат. "
+        "Не перефразовуй. Правильна пунктуація."
+    ),
+}
+_TONES = {
+    "casual": "Тон: невимушений, розмовний.",
+    "business": "Тон: діловий, стриманий.",
+    "neutral": "Тон: нейтральний.",
+}
+
+
+def normalize_enhance(raw: object) -> dict | None:
+    """Coerce a profile's `enhance` block, or None when absent/unusable.
+    Old profiles have no block -> None -> the global enhance_style applies."""
+    if not isinstance(raw, dict):
+        return None
+    level = str(raw.get("level", "")).strip().lower()
+    if level not in config.ENHANCE_LEVELS:
+        level = "clean"
+    tone = str(raw.get("tone", "") or "").strip().lower()
+    examples = []
+    for e in raw.get("examples") or []:
+        if isinstance(e, dict):
+            a, b = str(e.get("in", "")).strip(), str(e.get("out", "")).strip()
+            if a and b and len(examples) < _ENH_EXAMPLES_MAX:
+                examples.append({"in": a, "out": b})
+
+    def _strs(v):
+        return [str(x).strip() for x in (v or []) if str(x).strip()][:_ENH_LIST_MAX] if isinstance(v, list) else []
+
+    return {
+        "level": level,
+        "tone": tone if tone in _TONES else "",
+        "examples": examples,
+        "glossary": _strs(raw.get("glossary")),
+        "banned": _strs(raw.get("banned")),
+    }
+
+
+def model_size_b(model: str) -> float | None:
+    """Parameter count in billions parsed from an Ollama tag ('gemma3:1b' -> 1.0,
+    'gemma3:270m' -> 0.27), or None when the tag does not say."""
+    m = re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*([bm])\b", (model or "").lower())
+    if not m:
+        return None
+    n = float(m.group(1))
+    return n if m.group(2) == "b" else n / 1000
+
+
+def cap_level(level: str, model: str) -> str:
+    """Limit *level* to what the model can be trusted with (<3B: max 'clean')."""
+    size = model_size_b(model)
+    if size is not None and size < config.ENHANCE_SMALL_MODEL_B:
+        order = config.ENHANCE_LEVELS
+        cap = config.ENHANCE_SMALL_MODEL_MAX_LEVEL
+        if order.index(level) > order.index(cap):
+            return cap
+    return level
+
+
+def active_enhance(profiles: list[dict], active_names: list[str], language: str) -> dict | None:
+    """The `enhance` block of the first active same-language profile that has one."""
+    for p in active_for_language(profiles, active_names, language):
+        enh = normalize_enhance(p.get("enhance"))
+        if enh is not None:
+            return enh
+    return None
+
+
+def enhance_plan(
+    profiles: list[dict],
+    active_names: list[str],
+    language: str,
+    global_preset: str,
+    model: str,
+) -> dict:
+    """Everything `_maybe_enhance` needs: style prompt, few-shot, anchor, the
+    effective level (for the guard) and where the style came from.
+
+    Active profile with an `enhance` block wins; otherwise the global preset
+    (the pre-04.12 behaviour, level 'rewrite' bounds for the guard)."""
+    enh = active_enhance(profiles, active_names, language)
+    preset = None if global_preset == "custom" else global_preset
+    if enh is None:
+        return {
+            "style": compose_style_prompt(profiles, active_names, language, preset),
+            "example": style_example(global_preset),
+            "anchor": style_anchor(global_preset),
+            "level": "rewrite",
+            "source": "global",
+        }
+    level = cap_level(enh["level"], model)
+    parts = []
+    if level in _LEVEL_PROMPTS:
+        parts.append(_LEVEL_PROMPTS[level])
+    else:
+        parts.append(compose_style_prompt(profiles, active_names, language, preset))
+    if level == "punct":
+        pass
+    elif enh["tone"]:
+        parts.append(_TONES[enh["tone"]])
+    if enh["glossary"]:
+        parts.append("Пиши саме так: " + ", ".join(enh["glossary"]) + ".")
+    if enh["banned"]:
+        parts.append("Не вживай слів: " + ", ".join(enh["banned"]) + ".")
+    if level != "rewrite":
+        # profile style_prompt still applies on top of the level rules
+        for p in active_for_language(profiles, active_names, language):
+            sp = (p.get("style_prompt") or "").strip()
+            if sp and sp not in parts:
+                parts.append(sp)
+                break
+    exs = [(e["in"], e["out"]) for e in enh["examples"]]
+    return {
+        "style": "\n".join(parts)[:STYLE_PROMPT_CHAR_LIMIT],
+        "example": exs or None,
+        "anchor": None,
+        "level": level,
+        "source": "profile",
+    }
+
+
 def validate_profile(d: object) -> dict | None:
     """Coerce one parsed item into a clean profile, or None if unusable.
     Defensive: imported JSON comes from an LLM and may be ragged."""
@@ -429,7 +562,11 @@ def validate_profile(d: object) -> dict | None:
         return None
     if lang not in _KNOWN_LANGS:
         lang = "uk"  # sane default rather than dropping a useful profile
-    return {"name": name, "language": lang, "prompt": prompt, "style_prompt": style_prompt}
+    out = {"name": name, "language": lang, "prompt": prompt, "style_prompt": style_prompt}
+    enh = normalize_enhance(d.get("enhance"))
+    if enh is not None:
+        out["enhance"] = enh
+    return out
 
 
 # Typographic → ASCII, for the lenient retry below. Chat AIs (notably ChatGPT)
@@ -541,6 +678,7 @@ def upsert_profile(
     original_name: str | None = None,
     style_prompt: str = "",
     original_language: str | None = None,
+    enhance: dict | None = None,
 ) -> tuple[list[dict], str | None]:
     """Add a new profile or edit an existing one (the Settings-window editor).
 
@@ -554,7 +692,13 @@ def upsert_profile(
     same-language name clash, in which case `profiles` is returned unchanged.
     """
     clean = validate_profile(
-        {"name": name, "language": language, "prompt": prompt, "style_prompt": style_prompt}
+        {
+            "name": name,
+            "language": language,
+            "prompt": prompt,
+            "style_prompt": style_prompt,
+            "enhance": enhance,
+        }
     )
     if clean is None:
         return profiles, "Name and prompt can't be empty."
@@ -576,6 +720,8 @@ def upsert_profile(
         return profiles, f"Profile “{original_name}” not found."
     if _key(clean) != orig_key and _key(clean) in keys:
         return profiles, f"A profile named “{clean['name']}” already exists in this language."
+    if enhance is None and "enhance" in out[idx]:
+        clean["enhance"] = out[idx]["enhance"]  # editor without the field must not erase it
     out[idx] = clean
     return out, None
 

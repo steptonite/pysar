@@ -89,7 +89,7 @@ def test_build_html_placeholder_is_consumed():
 def test_build_html_has_enhance_screen_and_controls():
     html = build_html(_state())
     assert 'id="screen-enhance"' in html
-    for cid in ("go-enhance", "enh-enabled", "enh-style", "enh-model", "enh-status", "back-enh"):
+    for cid in ("enh-enabled", "enh-style", "enh-model", "enh-status"):
         assert f'id="{cid}"' in html
 
 
@@ -130,7 +130,6 @@ def test_build_html_has_ft_screen_and_controls():
     html = build_html(_state())
     assert 'id="screen-ft"' in html
     for cid in (
-        "go-ft",
         "ft-lang",
         "ft-pick",
         "ft-bar",
@@ -138,13 +137,11 @@ def test_build_html_has_ft_screen_and_controls():
         "ft-qlist",
         "ft-pause",
         "ft-cancel-all",
-        "back-ft",
-        "ft-prompt-src",
-        "ft-prompt",
-        "ft-meter",
-        "ft-count",
-        "ft-example",
-        "ft-need",
+        "hint-src",
+        "hint-text",
+        "hint-meter",
+        "hint-count",
+        "hint-example",
     ):
         assert f'id="{cid}"' in html
 
@@ -319,8 +316,8 @@ def test_ft_diar_change_updates_state_before_sending():
 
 def test_speaker_count_control_is_on_both_screens():
     html = build_html(_state(diar_speakers=3))
-    assert '<select id="mt-spk">' in html
-    assert '<select id="ft-spk">' in html
+    assert '<select id="mt-spk"' in html
+    assert '<select id="ft-spk"' in html
     assert 'send("set_diar_speakers"' in html
     assert '"diar_speakers": 3' in html or '"diar_speakers":3' in html
 
@@ -336,7 +333,7 @@ def test_dispatch_routes_the_speaker_count():
 
 def test_thermal_control_is_on_the_file_screen():
     html = build_html(_state(thermal_mode="gentle"))
-    assert '<select id="ft-thermal">' in html
+    assert '<select id="thermal-mode">' in html
     assert 'send("set_thermal_mode"' in html
     assert '"thermal_mode": "gentle"' in html or '"thermal_mode":"gentle"' in html
 
@@ -377,10 +374,11 @@ def test_thermal_switch_is_on_both_screens():
     assert '"set_thermal_ft"' in html
 
 
-def test_thermal_level_select_is_on_both_screens():
+def test_thermal_level_select_is_single_shared_row():
+    # 05.12: поріг спільний -> один рядок «Коли робити паузу», не два.
     html = build_html(_state())
-    assert '<select id="mt-thermal">' in html
-    assert '<select id="ft-thermal">' in html
+    assert '<select id="thermal-mode">' in html
+    assert 'id="mt-thermal"' not in html and 'id="ft-thermal"' not in html
 
 
 def test_thermal_switch_updates_state_before_sending():
@@ -392,5 +390,77 @@ def test_thermal_switch_updates_state_before_sending():
 
 def test_thermal_level_row_hidden_when_guard_is_off():
     html = build_html(_state())
-    assert "-thermal-row" in html
-    assert 'row.style.display = on ? "" : "none"' in html
+    assert 'id="thermal-row"' in html
+    assert 'thRow.style.display' in html
+
+
+# ── v4 window (04.12.2026): sidebar, history, permissions, onboarding, cleanup ──
+import os  # noqa: E402
+import time  # noqa: E402
+
+from pysar.backend import settings_window as sw  # noqa: E402
+
+
+def test_v4_has_four_sections_and_onboarding():
+    html = build_html(_state())
+    for vid in ("v-hist", "v-dict", "v-meet", "v-sys", "ob1", "ob2", "ob3"):
+        assert f'id="{vid}"' in html
+    assert "Розширені" in html and "clear-ask" in html and "show-log" in html
+
+
+def test_v4_flags_are_embedded_as_data_uris():
+    html = build_html(_state())
+    assert "data:image/png;base64," in html and "/*__FLAGS__*/" not in html
+
+
+def test_history_from_fixtures(tmp_path):
+    tr, rec = tmp_path / "t", tmp_path / "r"
+    tr.mkdir(); rec.mkdir()
+    (tr / "transcript_2026-12-03_14-00-00.md").write_text("# Pysar transcript\n\n**You · 14:00:01**\n\nпривіт світе\n\n_— ended 14:05 —_\n")
+    (tr / "file_лекція_2026-12-02_10-00-00.md").write_text("# x\n\nтекст файлу\n")
+    (tr / "transcript_2026-12-03_14-00-00.спікери.md").write_text("skip")
+    (tr / "notes.md").write_text("skip")
+    (rec / "2026-12-04_09-15-00_000001.wav").write_bytes(b"")
+    items, paths = sw.build_history(tr, rec, journal_dir=tmp_path / "j")
+    assert [h["kind"] for h in items] == ["dict", "meet", "file"]
+    assert items[1]["text"] == "привіт світе" and items[1]["words"] == 2
+    assert items[2]["title"] == "лекція"
+    assert all(h["id"] in paths for h in items)
+
+
+def test_clear_older_removes_only_old_audio(tmp_path, monkeypatch):
+    from pysar import recordings as rec
+
+    r, m = tmp_path / "r", tmp_path / "m"
+    r.mkdir(); m.mkdir()
+    monkeypatch.setattr(rec, "_RECORDINGS", r)
+    monkeypatch.setattr(rec, "_MEETINGS", m)
+    old, new = r / "old.wav", r / "new.wav"
+    old.write_bytes(b"x"); new.write_bytes(b"x")
+    past = time.time() - 100 * 86400
+    os.utime(old, (past, past))
+    txt = tmp_path / "keep.md"; txt.write_text("t")
+    assert sw.clear_older(30) == 1
+    assert not old.exists() and new.exists() and txt.exists()
+
+
+def test_onboarding_rules():
+    assert sw.onboarding_needed({"mic": True, "kbd": True}, {"seen": False, "dismissed": False})
+    assert not sw.onboarding_needed({"mic": True, "kbd": True}, {"seen": True, "dismissed": False})
+    assert sw.onboarding_needed({"mic": False, "kbd": True}, {"seen": True, "dismissed": False})
+    assert not sw.onboarding_needed({"mic": False, "kbd": False}, {"seen": True, "dismissed": True})
+
+
+def test_onboarding_flag_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "_onboarding_file", lambda: tmp_path / "onboarding.json")
+    assert sw.onboarding_flags() == {"seen": False, "dismissed": False}
+    sw.onboarding_save()
+    assert sw.onboarding_flags() == {"seen": True, "dismissed": True}
+
+
+def test_history_actions_ignore_unknown_ids(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sw, "_open", lambda a: calls.append(a))
+    ex = sw._Extras(type("W", (), {"_handlers": {}, "_state_provider": lambda s: {}})())
+    ex.hist_open("../../etc/passwd"); ex.hist_reveal(None)
+    assert calls == []

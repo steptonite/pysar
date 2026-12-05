@@ -1,27 +1,37 @@
-"""Native Settings window — an NSWindow hosting a WKWebView.
+"""Native Settings window — an NSWindow hosting a WKWebView (v4, 04.12.2026).
 
-Why a WebView and not hand-laid NSViews: the panel (general settings + the
-drill-in profile editor) is far less code as one styled HTML document, and it
-matches the project's web-first visual language. The WebContent process only
-exists while the window is open.
+Layout: a sidebar (History · Dictation · Meetings & files · System) over one
+styled HTML document, plus a 3-step onboarding overlay. Every control keeps the
+element id and the handler name it had in the old drill-in screens, so the
+back-end handlers in ``_macos.py`` are untouched; the new bits (history list,
+macOS permission status, onboarding flag, "clear older", "show log") live in
+the ``_Extras`` layer below, which ``SettingsWindow`` merges in on its own.
 
 This module is split so the logic is testable without AppKit:
   • build_html(state)        — pure: renders the document from a state dict
   • dispatch(msg, handlers)  — pure: routes a JS→Python message to a handler
+  • build_history / permissions_state / clear_older — plain functions, tested
+                               against temp dirs (never the real user data)
   • SettingsWindow           — thin glue (NSWindow + WKWebView + bridge), only
                                touched at runtime, never in tests
 
 After the first paint the window is never reloaded: state changes are pushed in
 with evaluateJavaScript(window.pysarApply(...)), so the user keeps their place
-(e.g. inside the Profiles screen) across an edit/delete/import.
+across an edit/delete/import.
 
 The heavy AppKit/WebKit imports are lazy (inside SettingsWindow) so importing
 this module — e.g. from the test suite — needs nothing but the stdlib.
 """
 
+import base64
 import contextlib
 import json
+import re
+import subprocess
+import time
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 
 # ── Pure core (testable) ─────────────────────────────────────────────────────
 
@@ -44,11 +54,30 @@ def dispatch(msg: dict, handlers: dict[str, Callable]) -> None:
         handler()
 
 
+_FLAGS_DIR = Path(__file__).resolve().parent / "flags"
+_flag_cache: dict | None = None
+
+
+def _flag_uris() -> dict:
+    """Colour flag chips (backend/flags/*.png) as data: URIs, loaded once. The
+    page is loaded with no base URL, so file: sources would not resolve."""
+    global _flag_cache
+    if _flag_cache is None:
+        out = {}
+        with contextlib.suppress(Exception):
+            for p in sorted(_FLAGS_DIR.glob("*.png")):
+                out[p.stem] = "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
+        _flag_cache = out
+    return _flag_cache
+
+
 def build_html(state: dict) -> str:
     """Render the settings document. ``state`` carries the general settings plus
     the profile library (profiles, active_profiles, current_lang, token_budget).
     """
-    return _TEMPLATE.replace("/*__STATE__*/null", _encode(state))
+    return _TEMPLATE.replace("/*__FLAGS__*/{}", json.dumps(_flag_uris())).replace(
+        "/*__STATE__*/null", _encode(state)
+    )
 
 
 def _encode(state: dict) -> str:
@@ -57,685 +86,1288 @@ def _encode(state: dict) -> str:
     return json.dumps(state, ensure_ascii=False).replace("<", "\\u003c")
 
 
+# ── v4 extras: history, permissions, onboarding flag, cleanup ────────────────
+# Kept free of AppKit at import time; every OS touch is lazy and wrapped, so a
+# missing framework degrades to "unknown", never to a broken window.
+
+_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})")
+_PREVIEW_CHARS = 1500
+_MD_READ_MAX = 400_000
+_HISTORY_LIMIT = 80
+_TURNS_FOR_NEWEST = 15  # реплік по голосах шлемо лише для найновіших карток
+
+
+def is_live_or_recent_slot(n_done: int) -> bool:
+    return n_done < _TURNS_FOR_NEWEST
+_hist_cache: dict = {"t": 0.0, "items": [], "paths": {}, "key": None}
+
+
+def _clean_md(raw: str) -> str:
+    """A transcript .md as plain reading text: drop the title line and the
+    **speaker · HH:MM:SS** stamps, keep the spoken lines."""
+    lines = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("# ") or s.startswith("_—"):
+            continue
+        if s.startswith("**") and s.endswith("**"):
+            continue
+        lines.append(s)
+    return "\n\n".join(lines)
+
+
+def _parse_stamp(name: str, fallback: float) -> datetime:
+    m = _TS_RE.search(name)
+    if m:
+        with contextlib.suppress(ValueError):
+            return datetime.strptime(f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}", "%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(fallback)
+
+
+def _wav_seconds(p: Path) -> int:
+    import wave
+
+    with contextlib.suppress(Exception), wave.open(str(p), "rb") as wf:
+        return int(wf.getnframes() / float(wf.getframerate() or 1))
+    return 0
+
+
+def _load_journal(journal_dir: Path | None = None) -> list[dict]:
+    from .. import history as hj
+
+    with contextlib.suppress(Exception):
+        return hj.load_dictations(limit=_HISTORY_LIMIT * 2, directory=journal_dir)
+    return []
+
+
+def voices_sidecar(md: Path) -> Path:
+    """`<транскрипт>.голоси.json`: імена голосів і ручні призначення реплік."""
+    return md.with_suffix(".голоси.json")
+
+
+def load_voice_names(md: Path) -> dict:
+    """{"names": {"Голос 1": "Оля"}, "turns": {"3": "Голос 2"}} (порожнє, якщо файлу нема)."""
+    out = {"names": {}, "turns": {}}
+    with contextlib.suppress(Exception):
+        raw = json.loads(voices_sidecar(md).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k in ("names", "turns"):
+                v = raw.get(k)
+                if isinstance(v, dict):
+                    out[k] = {str(a)[:80]: str(b)[:80] for a, b in v.items()}
+    return out
+
+
+def save_voice_names(md: Path, data: dict) -> None:
+    sc = voices_sidecar(md)
+    clean = {k: {a: b for a, b in (data.get(k) or {}).items() if b} for k in ("names", "turns")}
+    if not clean["names"] and not clean["turns"]:
+        with contextlib.suppress(OSError):
+            sc.unlink()
+        return
+    tmp = sc.with_name(sc.name + ".tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(sc)
+
+
+_NOT_VOICES = {"", "Вони", "Невідомий голос"}
+
+
+def _short_t(t) -> str:
+    """«0:00:09» -> «00:09» (як в острові); година лишається, якщо вона є."""
+    s = str(t or "")
+    parts = s.split(":")
+    if len(parts) == 3 and parts[0].isdigit() and int(parts[0]) == 0:
+        return f"{parts[1].zfill(2)}:{parts[2].zfill(2)}"
+    return s
+
+
+def real_voices(turns: list[dict]) -> list[str]:
+    """Справжні голоси зустрічі (ім'я для показу), без «Вони» і «Невідомий голос»."""
+    out: list[str] = []
+    for t in turns:
+        if t.get("unk") or t.get("raw") in _NOT_VOICES:
+            continue
+        w = t.get("who") or ""
+        if w and w not in out:
+            out.append(w)
+    return out
+
+
+def apply_voice_names(turns: list[dict], side: dict) -> list[dict]:
+    """Репліки з ім'ям для показу: `raw` — оригінальна мітка (ключ для
+    перейменування), `who` — що бачить людина, `unk` — голос не розпізнано."""
+    names, per = side.get("names") or {}, side.get("turns") or {}
+    out = []
+    for i, t in enumerate(turns):
+        raw = t["who"]
+        unk = raw in ("", "Невідомий голос")
+        if str(i) in per:
+            raw, unk = per[str(i)], False
+        out.append({**t, "i": i, "raw": raw, "who": names.get(raw, raw), "unk": unk})
+    return out
+
+
+def build_history(
+    transcripts: Path | None = None,
+    recordings: Path | None = None,
+    limit: int = _HISTORY_LIMIT,
+    journal_dir: Path | None = None,
+) -> tuple[list[dict], dict[str, Path]]:
+    """Recent dictations and meetings/files from what is already on disk.
+
+    Dictations exist only as saved WAVs (the app keeps no dictation text), so
+    they list as time + length. Meetings and files come from the transcript
+    .md files, with a short preview for reading and search. Returns
+    (items newest-first, id → path) — the id map is how open/copy/reveal find
+    the file again without trusting a path coming back from the page.
+    """
+    if transcripts is None or recordings is None:
+        from .. import recordings as rec
+        from .. import transcripts as tr
+
+        transcripts = transcripts or tr.transcripts_dir()
+        recordings = recordings or rec.recordings_dir()
+    items: list[dict] = []
+    paths: dict[str, Path] = {}
+
+    # Диктовки: журнал history/*.jsonl (текст + оригінал + застосунок). WAV
+    # без пари в журналі (старі записи) лишаються рядками «тільки звук».
+    journal = _load_journal(journal_dir)
+    jts = sorted(float(r.get("ts") or 0) for r in journal)
+    for r in journal:
+        when = datetime.fromtimestamp(float(r.get("ts") or 0))
+        hid = "j:" + str(r.get("id"))
+        full = str(r.get("text") or "")
+        items.append(
+            {
+                "id": hid, "kind": "dict", "title": "", "text": full[:6000],
+                "orig": str(r.get("original") or "")[:6000],
+                "app": str(r.get("app") or ""), "lang": str(r.get("lang") or ""),
+                "profiles": list(r.get("profiles") or []),
+                "day": when.strftime("%Y-%m-%d"), "time": when.strftime("%H:%M"),
+                "dur": 0, "words": len(full.split()), "can_text": False, "can_paste": True,
+                "_ts": when.timestamp(),
+            }
+        )
+        _hist_cache.setdefault("rec", {})[hid] = full
+    with contextlib.suppress(Exception):
+        for p in recordings.glob("*.wav"):
+            st = p.stat()
+            when = _parse_stamp(p.name, st.st_mtime)
+            w0 = when.timestamp()
+            if any(w0 - 5 <= t <= w0 + 240 for t in jts):
+                continue  # цю диктовку вже показує журнал
+            hid = "d:" + p.name
+            items.append(
+                {
+                    "id": hid, "kind": "dict", "title": "", "text": "",
+                    "day": when.strftime("%Y-%m-%d"), "time": when.strftime("%H:%M"),
+                    "dur": _wav_seconds(p), "words": 0, "can_text": False,
+                    "_ts": w0,
+                }
+            )
+            paths[hid] = p
+    from .. import history as hj
+
+    turns_done: list[int] = []
+    with contextlib.suppress(Exception):
+        for p in sorted(transcripts.glob("*.md"), key=lambda q: q.stat().st_mtime, reverse=True):
+            name = p.name
+            is_file = name.startswith("file_")
+            if not (name.startswith("transcript_") or is_file) or name.endswith(".спікери.md"):
+                continue
+            st = p.stat()
+            when = _parse_stamp(name, st.st_mtime)
+            try:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    body = _clean_md(fh.read(_MD_READ_MAX))
+            except OSError:
+                body = ""
+            title = ""
+            if is_file:
+                stem = name[len("file_"):-3]
+                m = _TS_RE.search(stem)
+                title = (stem[: m.start()].rstrip("_") if m else stem) or stem
+            hid = ("f:" if is_file else "m:") + name
+            live = (not is_file) and hj.is_live(p)
+            turns, voices = [], []
+            if len(items) < 400:
+                with contextlib.suppress(Exception), open(p, encoding="utf-8", errors="replace") as fh:
+                    allt = hj.parse_turns(fh.read(_MD_READ_MAX))
+                if allt:
+                    allt = apply_voice_names(allt, load_voice_names(p))
+                voices = real_voices(allt) if allt else []
+                if is_live_or_recent_slot(len(turns_done)):
+                    turns = [
+                        {k: t[k] for k in ("who", "t", "i", "raw", "unk")} | {"text": t["text"][:420], "t": _short_t(t.get("t"))}
+                        for t in allt[-40 if live else None:][:40]
+                    ]
+                turns_done.append(1)
+            items.append(
+                {
+                    "id": hid, "kind": "file" if is_file else "meet", "title": title,
+                    "text": body[:_PREVIEW_CHARS],
+                    "day": when.strftime("%Y-%m-%d"), "time": when.strftime("%H:%M"),
+                    "dur": 0, "words": len(body.split()), "can_text": True,
+                    "live": live, "turns": turns, "voices": voices,
+                    "_ts": when.timestamp(),
+                }
+            )
+            paths[hid] = p
+    items.sort(key=lambda h: (bool(h.get("live")), h["_ts"]), reverse=True)
+    items = items[:limit]
+    keep = {h["id"] for h in items}
+    for h in items:
+        h.pop("_ts", None)
+    return items, {k: v for k, v in paths.items() if k in keep}
+
+
+def cached_history(force: bool = False) -> tuple[list[dict], dict[str, Path]]:
+    """build_history() with a short TTL: state is pushed every second while a
+    file queue runs, and the folder scan should not run that often."""
+    now = time.monotonic()
+    ttl = 1.0 if any(h.get("live") for h in _hist_cache["items"]) else 4.0
+    if force or now - _hist_cache["t"] > ttl:
+        items, paths = build_history()
+        _hist_cache.update(t=now, items=items, paths=paths)
+    return _hist_cache["items"], _hist_cache["paths"]
+
+
+def permissions_state() -> dict:
+    """macOS permission status for the three rows in System/onboarding. Status
+    only — nothing here shows a system prompt. True / False; a probe that fails
+    reads False (the row then offers the button, the safe side)."""
+    out = {"mic": False, "kbd": False, "screen": False}
+    with contextlib.suppress(Exception):
+        from AVFoundation import AVCaptureDevice
+
+        out["mic"] = int(AVCaptureDevice.authorizationStatusForMediaType_("soun")) == 3
+    with contextlib.suppress(Exception):
+        from . import _permissions
+
+        out["kbd"] = (
+            _permissions.input_monitoring_status() == _permissions.GRANTED
+            and _permissions.ensure_accessibility(prompt=False)
+        )
+    with contextlib.suppress(Exception):
+        import Quartz
+
+        out["screen"] = bool(Quartz.CGPreflightScreenCaptureAccess())
+    return out
+
+
+_PANES = {
+    "mic": "Privacy_Microphone",
+    "kbd": "Privacy_ListenEvent",
+    "screen": "Privacy_ScreenCapture",
+}
+
+
+def _open(args: list[str]) -> None:
+    with contextlib.suppress(Exception):
+        subprocess.Popen(["open", *args])  # noqa: S603,S607 — fixed argv, no shell
+
+
+def request_permission(kind: str) -> None:
+    """Ask for one permission: the system prompt where macOS has one and the
+    answer is still open, otherwise the matching System Settings pane."""
+    if kind not in _PANES:
+        return
+    prompted = False
+    with contextlib.suppress(Exception):
+        if kind == "mic":
+            from AVFoundation import AVCaptureDevice
+
+            if int(AVCaptureDevice.authorizationStatusForMediaType_("soun")) == 0:
+                AVCaptureDevice.requestAccessForMediaType_completionHandler_("soun", lambda ok: None)
+                prompted = True
+        elif kind == "kbd":
+            from . import _permissions
+
+            _permissions.request_input_monitoring()
+            _permissions.ensure_accessibility(prompt=True)
+        elif kind == "screen":
+            import Quartz
+
+            Quartz.CGRequestScreenCaptureAccess()
+    if not prompted:
+        _open([f"x-apple.systempreferences:com.apple.preference.security?{_PANES[kind]}"])
+
+
+def _onboarding_file() -> Path:
+    from ..paths import data_dir
+
+    return data_dir() / "onboarding.json"
+
+
+def _prefs_file() -> Path:
+    from ..paths import data_dir
+
+    return data_dir() / "window_prefs.json"
+
+
+def window_prefs() -> dict:
+    """Дрібні налаштування вигляду вікна (компактна панель). Власний файл."""
+    try:
+        d = json.loads(_prefs_file().read_text())
+        return {"sb_compact": bool(d.get("sb_compact"))}
+    except Exception:
+        return {"sb_compact": False}
+
+
+def save_window_prefs(**kw) -> None:
+    try:
+        f = _prefs_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({**window_prefs(), **kw}))
+    except Exception as e:
+        print(f"⚠️ could not save window prefs: {e}")
+
+
+def onboarding_flags() -> dict:
+    """{"seen": bool, "dismissed": bool}. Own tiny file rather than a settings
+    key: settings.json only round-trips the keys listed in recordings.DEFAULTS."""
+    try:
+        d = json.loads(_onboarding_file().read_text())
+        return {"seen": bool(d.get("seen")), "dismissed": bool(d.get("dismissed"))}
+    except Exception:
+        return {"seen": False, "dismissed": False}
+
+
+def onboarding_save(seen: bool = True, dismissed: bool = True) -> None:
+    try:
+        f = _onboarding_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"seen": seen, "dismissed": dismissed}))
+    except Exception as e:
+        print(f"⚠️ could not save onboarding flag: {e}")
+
+
+# Live onboarding state (set by the page via the "ob_step" message): while step 2
+# («Спробуй тут») is open, a dictation result goes straight into the page's
+# textarea through evaluateJavaScript — a ⌘V into our own WKWebView from an
+# accessory app never arrives (04.12.2026).
+_OB_LIVE: dict = {"step": 0, "win": None}
+
+
+def onboarding_try_active() -> bool:
+    return _OB_LIVE.get("step") == 2 and _OB_LIVE.get("win") is not None
+
+
+def deliver_onboarding_text(text: str) -> bool:
+    """Append *text* to the onboarding «try» field. True = handled (caller must
+    not paste). Never raises."""
+    win = _OB_LIVE.get("win")
+    if _OB_LIVE.get("step") != 2 or win is None or not text:
+        return False
+    try:
+        js = f"window.pysarOnbTry && window.pysarOnbTry({_encode(text)});"
+        wv = getattr(win, "_webview", None)
+        w = getattr(win, "_window", None)
+        if wv is None or w is None or not w.isVisible():
+            _OB_LIVE["step"] = 0  # window closed mid-onboarding: stop swallowing text
+            return False
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(lambda: wv.evaluateJavaScript_completionHandler_(js, None))
+        return True
+    except Exception as e:
+        print(f"⚠️ onboarding try-field delivery failed: {e}")
+        return False
+
+
+def onboarding_needed(perms: dict, flags: dict | None = None) -> bool:
+    """First run, or the two required permissions (mic, keyboard) are missing
+    and the user has not waved the intro away."""
+    f = flags if flags is not None else onboarding_flags()
+    if not f["seen"]:
+        return True
+    missing = not (perms.get("mic") and perms.get("kbd"))
+    return missing and not f["dismissed"]
+
+
+def clear_older(days: int, now: float | None = None) -> int:
+    """Delete dictation WAVs and meeting audio sessions older than ``days``.
+    Transcripts (the text) are never touched. Returns the file count removed.
+    Only ever called from the confirmed button, never on its own."""
+    from .. import recordings as rec
+
+    cutoff = (now if now is not None else time.time()) - max(1, int(days)) * 86400
+    n = 0
+    with contextlib.suppress(Exception):
+        for p in rec.recordings_dir().glob("*.wav"):
+            with contextlib.suppress(Exception):
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    n += 1
+    with contextlib.suppress(Exception):
+        for files in rec.meeting_sessions().values():
+            if rec._session_mtime(files) < cutoff:
+                for f in files:
+                    with contextlib.suppress(Exception):
+                        f.unlink()
+                        n += 1
+    return n
+
+
+def _app_icon_uri() -> str:
+    """The app mark as a small PNG data: URI for the sidebar/onboarding."""
+    try:
+        from AppKit import NSBitmapImageRep, NSImage, NSPNGFileType
+
+        icns = Path(__file__).resolve().parents[2] / "assets" / "Pysar.icns"
+        from AppKit import NSCompositingOperationSourceOver, NSGraphicsContext
+
+        img = NSImage.alloc().initWithContentsOfFile_(str(icns))
+        # 04.12: TIFFRepresentation carried every icns rep (~900 KB data URI on
+        # each state push) — draw once into a single 128 px bitmap instead.
+        rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, 128, 128, 8, 4, True, False, "NSCalibratedRGBColorSpace", 0, 0)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.setCurrentContext_(NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep))
+        img.drawInRect_fromRect_operation_fraction_(((0, 0), (128, 128)), ((0, 0), (0, 0)), NSCompositingOperationSourceOver, 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        data = rep.representationUsingType_properties_(NSPNGFileType, None)
+        return "data:image/png;base64," + base64.b64encode(bytes(data)).decode()
+    except Exception:
+        return ""
+
+
+class _Extras:
+    """State additions and JS-action handlers owned by the window itself."""
+
+    def __init__(self, window: "SettingsWindow"):
+        self._w = window
+        self._icon: str | None = None
+        self._perm_cache: tuple[float, dict] = (0.0, {})
+
+    def perms(self) -> dict:
+        t, v = self._perm_cache
+        if time.monotonic() - t > 1.5 or not v:
+            v = permissions_state()
+            self._perm_cache = (time.monotonic(), v)
+        return v
+
+    def extend_state(self, state: dict, fresh: bool = False) -> dict:
+        if self._icon is None:
+            self._icon = _app_icon_uri()
+        perms = self.perms()
+        state["history"] = cached_history(force=fresh)[0]
+        with contextlib.suppress(Exception):
+            from .. import history as hj
+
+            n, days = hj.journal_stats()
+            state["hist_stats"] = {"dictations": n, "days": days}
+        state["perms"] = perms
+        state["app_icon"] = self._icon
+        state["onboarding_show"] = onboarding_needed(perms)
+        state["sb_compact"] = window_prefs()["sb_compact"]
+        return state
+
+    def _path(self, hid) -> Path | None:
+        p = _hist_cache["paths"].get(hid) if isinstance(hid, str) else None
+        return p if p is not None and p.exists() else None
+
+    def _ui(self, key: str, **kw) -> str:
+        from ..i18n import t
+
+        try:
+            return t(self._w._state_provider().get("ui_lang", "uk"), key, **kw)
+        except Exception:
+            return key
+
+    def handlers(self) -> dict[str, Callable]:
+        return {
+            "hist_open": self.hist_open,
+            "hist_reveal": self.hist_reveal,
+            "hist_copy": self.hist_copy,
+            "hist_copy_text": self.hist_copy_text,
+            "hist_paste": self.hist_paste,
+            "hist_poll": self.hist_poll,
+            "sb_compact": lambda v=False: save_window_prefs(sb_compact=bool(v)),
+            "voice_rename": self.voice_rename,
+            "voice_assign": self.voice_assign,
+            "perm_request": request_permission,
+            "ob_finish": self.ob_finish,
+            "ob_step": self.ob_step,
+            "clear_older": self.clear_older,
+            "show_log": self.show_log,
+        }
+
+    def hist_open(self, hid) -> None:
+        p = self._path(hid)
+        if p is not None:
+            _open([str(p)])
+
+    def hist_reveal(self, hid) -> None:
+        p = self._path(hid)
+        if p is not None:
+            _open(["-R", str(p)])
+
+    def hist_copy(self, hid) -> None:
+        p = self._path(hid)
+        if p is None or p.suffix != ".md":
+            return
+        with contextlib.suppress(Exception):
+            text = _clean_md(p.read_text(encoding="utf-8", errors="replace"))
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)  # noqa: S603,S607
+            self._w.refresh(notice=self._ui("v4.hist.copied"))
+
+    def hist_copy_text(self, hid) -> None:
+        """Скопіювати текст диктовки з журналу (id «j:…»)."""
+        text = _hist_cache.get("rec", {}).get(hid) if isinstance(hid, str) else None
+        if not text:
+            return
+        with contextlib.suppress(Exception):
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)  # noqa: S603,S607
+            self._w.refresh(notice=self._ui("v4.hist.copied"))
+
+    def hist_paste(self, hid) -> None:
+        """«Вставити ще раз»: Settings у фокусі, тож у чуже поле вставити не
+        можна. Текст стає «останньою диктовкою» й лягає в буфер — ⌃⌘V вставить
+        у будь-яке поле. Якщо застосунок не дав зворотного виклику — лише буфер."""
+        text = _hist_cache.get("rec", {}).get(hid) if isinstance(hid, str) else None
+        if not text:
+            return
+        with contextlib.suppress(Exception):
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)  # noqa: S603,S607
+        cb = self._w._handlers.get("hist_set_last")
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(text)
+        with contextlib.suppress(Exception):
+            en = self._w._state_provider().get("ui_lang") == "en"
+            self._w.refresh(
+                notice="Text is on the clipboard. Press ⌃⌘V in any field."
+                if en else "Текст у буфері. Натисни ⌃⌘V у потрібному полі."
+            )
+
+    def voice_rename(self, v) -> None:
+        """{id, raw, name}: ім'я голосу для всіх його реплік (порожнє — скинути)."""
+        p = self._path(v.get("id")) if isinstance(v, dict) else None
+        raw = str(v.get("raw") or "")[:80] if isinstance(v, dict) else ""
+        if p is None or p.suffix != ".md" or not raw:
+            return
+        with contextlib.suppress(Exception):
+            side = load_voice_names(p)
+            name = str(v.get("name") or "").strip()[:60]
+            if name and name != raw:
+                side["names"][raw] = name
+            else:
+                side["names"].pop(raw, None)
+            save_voice_names(p, side)
+            self._w.refresh(fresh=True)
+
+    def voice_assign(self, v) -> None:
+        """{id, i, raw}: призначити голос репліці №i (порожнє raw — зняти)."""
+        p = self._path(v.get("id")) if isinstance(v, dict) else None
+        if p is None or p.suffix != ".md":
+            return
+        with contextlib.suppress(Exception):
+            i = str(int(v.get("i")))
+            raw = str(v.get("raw") or "").strip()[:80]
+            side = load_voice_names(p)
+            if raw:
+                side["turns"][i] = raw
+            else:
+                side["turns"].pop(i, None)
+            save_voice_names(p, side)
+            self._w.refresh(fresh=True)
+
+    def hist_poll(self, _v=None) -> None:
+        """Раз на ~2 с, поки відкрита Історія: підтягнути нове (зустріч, що
+        дописується, свіжа диктовка). Пушимо лише коли знімок змінився."""
+        items, _ = cached_history()
+        sig = "|".join(
+            f"{h['id']}:{h.get('words', 0)}:{int(bool(h.get('live')))}" for h in items[:30]
+        )
+        if sig != _hist_cache.get("sig"):
+            _hist_cache["sig"] = sig
+            self._w.refresh()
+
+    def ob_step(self, value=None) -> None:
+        try:
+            _OB_LIVE["step"] = int(value or 0)
+            _OB_LIVE["win"] = self._w
+        except Exception:
+            _OB_LIVE["step"] = 0
+
+    def ob_finish(self, value=None) -> None:
+        _OB_LIVE["step"] = 0
+        value = value if isinstance(value, dict) else {}
+        onboarding_save(seen=True, dismissed=True)
+        lang = value.get("lang")
+        setter = self._w._handlers.get("set_dictation_lang")
+        if lang and setter is not None:
+            with contextlib.suppress(Exception):
+                setter(lang)
+
+    def clear_older(self, days) -> None:
+        try:
+            n = clear_older(int(days))
+        except Exception:
+            n = 0
+        _hist_cache["t"] = 0.0
+        self._w.refresh(notice=self._ui("v4.clear.done", n=n), fresh=True)
+
+    def show_log(self) -> None:
+        from ..paths import data_dir
+
+        log = data_dir() / "pysar.log"
+        _open(["-R", str(log)] if log.exists() else [str(data_dir())])
+
+
 # ── HTML/CSS/JS asset ────────────────────────────────────────────────────────
-# Single document, system font (SF), zinc neutrals, one calm accent, light/dark
-# aware. Labels above controls; no emoji in the chrome.
+# Single document, system font (SF), warm neutrals + petrol accent (#0a5a6b /
+# dark #4cc3d1, the v4 tray tokens), light/dark aware via prefers-color-scheme.
+
 _TEMPLATE = r"""<!doctype html>
-<html lang="en">
+<html lang="uk">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  :root{
-    --bg:#fbfbfc; --panel:#ffffff; --line:#e7e7ea; --line-strong:#d6d6db;
-    --ink:#1c1d21; --muted:#71727a; --accent:AccentColor; --accent-ink:#ffffff;
-    --danger:#e5484d; --radius:12px;
-  }
-  @media (prefers-color-scheme: dark){
-    :root{
-      --bg:#1b1c1f; --panel:#26272b; --line:#34353a; --line-strong:#3f4046;
-      --ink:#ececee; --muted:#9a9ba3; --accent:AccentColor; --accent-ink:#10131a;
-      --danger:#ff6369;
-    }
-  }
-  *{box-sizing:border-box}
-  html,body{margin:0; height:100%}
-  ::-webkit-scrollbar{width:9px;height:9px}
-  ::-webkit-scrollbar-thumb{background:var(--line-strong); border-radius:999px;
-    border:2px solid transparent; background-clip:padding-box}
-  body{
-    font:13px/1.45 -apple-system, system-ui, sans-serif;
-    color:var(--ink); background:var(--bg);
-    -webkit-font-smoothing:antialiased;
-    user-select:none; -webkit-user-select:none;
-  }
-  .screen{display:none; padding:0 20px 24px}
-  .screen.on{display:block}
-
-  header{
-    display:flex; flex-direction:row; align-items:center; gap:10px;
-    margin:0 -2px 18px; position:sticky; top:0; z-index:5; background:var(--bg);
-    padding:14px 2px 12px; border-bottom:1px solid var(--line-strong);
-  }
-  header h1{font-size:15px; font-weight:600; letter-spacing:-.01em; margin:0; text-align:left}
-  header .sub{font-size:12px; color:var(--muted)}
-  header.root h1{flex:1}
-  /* Drill-in screens: centre the title regardless of the back-label's width,
-     so it lands on the same spot on every screen instead of drifting with
-     "‹ Settings" vs "‹ Back" etc. */
-  header:not(.root){justify-content:center}
-  header:not(.root) .back{position:absolute; left:2px; top:50%; transform:translateY(-50%)}
-  header:not(.root) h1{width:100%; text-align:center}
-  .back{
-    display:inline-flex; align-items:center; gap:3px; cursor:pointer;
-    font-size:15px; font-weight:400; color:var(--accent); padding:2px 4px 2px 0;
-    margin-left:-2px; border-radius:6px;
-  }
-  .back:hover{opacity:.7}
-  .back svg{width:11px; height:11px}
-
-  .sec-title{
-    font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase;
-    color:var(--muted); margin:16px 2px 8px;
-  }
-  section{
-    background:var(--panel); border:1px solid var(--line);
-    border-radius:var(--radius); padding:4px 14px; margin-bottom:12px;
-  }
-  .row{
-    display:flex; align-items:center; gap:14px;
-    padding:11px 0; border-top:1px solid var(--line);
-  }
-  .row:first-child{border-top:0}
-  .row .body{flex:1; min-width:0}
-  .row .label{font-weight:500}
-  .row .help{color:var(--muted); font-size:12px; margin-top:2px;
-    overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .row.disabled{opacity:.45; pointer-events:none}
-  .row.nav{cursor:pointer}
-  .row.nav:hover{background:color-mix(in srgb, var(--accent) 7%, transparent);
-    margin:0 -14px; padding-left:14px; padding-right:14px; border-radius:8px}
-  .chev{color:var(--muted); font-size:15px}
-  .badge-beta{display:inline-block; margin-left:7px; padding:1px 7px; font-size:10px;
-    font-weight:600; letter-spacing:.03em; text-transform:uppercase; color:var(--accent);
-    background:color-mix(in srgb, var(--accent) 14%, transparent); border-radius:999px;
-    vertical-align:1px}
-
-  /* Toggle */
-  .toggle{position:relative; width:38px; height:22px; flex:0 0 auto}
-  .toggle input{opacity:0; width:100%; height:100%; margin:0; cursor:pointer}
-  .toggle .track{position:absolute; inset:0; background:var(--line-strong);
-    border-radius:999px; transition:background .18s ease; pointer-events:none}
-  .toggle .knob{position:absolute; top:2px; left:2px; width:18px; height:18px;
-    background:#fff; border-radius:50%; transition:transform .18s ease;
-    box-shadow:0 1px 2px rgba(0,0,0,.25); pointer-events:none}
-  .toggle input:checked + .track{background:var(--accent)}
-  .toggle input:checked + .track + .knob{transform:translateX(16px)}
-
-  select{
-    appearance:none; -webkit-appearance:none; font:inherit; color:var(--ink);
-    background:var(--bg); border:1px solid var(--line-strong); border-radius:8px;
-    padding:6px 28px 6px 10px; min-width:140px; max-width:200px; cursor:pointer;
-    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M1 1l4 4 4-4' fill='none' stroke='%2371727a' stroke-width='1.5'/></svg>");
-    background-repeat:no-repeat; background-position:right 10px center;
-  }
-  select:focus{outline:2px solid var(--accent); outline-offset:1px}
-
-  button{
-    font:inherit; font-weight:500; color:var(--ink);
-    background:var(--bg); border:1px solid var(--line-strong); border-radius:8px;
-    padding:6px 12px; cursor:pointer; transition:transform .08s ease;
-  }
-  button:hover{border-color:var(--accent)}
-  button:active{transform:translateY(1px)}
-  button.primary{background:var(--accent); color:var(--accent-ink); border-color:transparent}
-  button.primary:hover{filter:brightness(1.06)}
-  button.danger{color:var(--danger); border-color:transparent; background:transparent}
-  button.danger:hover{border-color:var(--danger)}
-  button.ghost{background:transparent}
-
-  kbd{font:inherit; font-weight:600; background:var(--bg);
-    border:1px solid var(--line-strong); border-bottom-width:2px;
-    border-radius:6px; padding:2px 7px; color:var(--ink)}
-
-  .kslist{display:flex; flex-direction:column; gap:7px; margin-top:8px}
-  .kslist .ksrow{display:flex; align-items:center; gap:9px;
-    color:var(--muted); font-size:12px}
-  .kslist .ksrow .kslabel{flex:1}
-  .kslist kbd{min-width:46px; text-align:center; font-size:12px}
-  .kslist kbd.muted{opacity:.5; border-style:dashed; font-weight:400}
-  .clearbtn{min-width:0; padding:4px 7px; color:var(--muted)}
-  .clearbtn:hover{border-color:var(--danger); color:var(--danger)}
-  .hkcap{display:flex; align-items:center; gap:8px}
-  .hkcap kbd{min-width:60px; text-align:center}
-  .iconbtn{padding:4px 9px; font-size:12px}
-
-  /* Profiles screen */
-  .pgroup{margin-bottom:14px}
-  .plang{display:flex; align-items:center; gap:10px; margin:0 2px 6px}
-  .plang .name{font-weight:600; letter-spacing:-.01em}
-  .plang .meter{flex:1; height:5px; border-radius:999px; background:var(--line-strong);
-    overflow:hidden; min-width:40px}
-  .plang .meter i{display:block; height:100%; background:var(--accent); width:0;
-    transition:width .2s ease}
-  .plang .meter.over i{background:var(--danger)}
-  /* File-transcription progress bar: same idiom as the token meter, full width */
-  .pbar{height:6px; border-radius:999px; background:var(--line-strong); overflow:hidden}
-  .pbar i{display:block; height:100%; background:var(--accent); width:0;
-    transition:width .3s ease}
-  .rrow{display:flex; align-items:center; gap:12px}
-  .rrow input[type=range]{flex:1; accent-color:var(--accent); height:4px; cursor:pointer}
-  .rrow .rval{flex:0 0 auto; font-size:12px; color:var(--muted);
-    font-variant-numeric:tabular-nums; min-width:38px; text-align:right}
-  .plang .count{font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums}
-  .prow{display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid var(--line)}
-  .prow:first-child{border-top:0}
-  .prow .pname{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .prow .pname.off{color:var(--muted)}
-  .addbtn{width:100%; font-size:12px; margin-top:4px}
-
-  .pform{margin:8px 0 4px; padding:13px; border:1px solid var(--line-strong);
-    border-radius:10px; background:var(--bg)}
-  .pform.warn{border-color:var(--danger); margin-top:8px}
-  .pform.warn #import-conflict-msg{font-size:12px; line-height:1.5; margin-bottom:11px}
-  .pform label{display:block; font-size:11px; color:var(--muted); margin:0 0 4px;
-    text-transform:uppercase; letter-spacing:.04em; font-weight:600}
-  .pform input[type=text], .pform textarea{
-    width:100%; font:inherit; color:var(--ink); background:var(--panel);
-    border:1px solid var(--line-strong); border-radius:8px; padding:7px 9px;
-    margin-bottom:11px; resize:vertical}
-  .pform textarea{min-height:70px; line-height:1.4}
-  .pform input:focus, .pform textarea:focus{outline:2px solid var(--accent); outline-offset:1px}
-  /* Meeting/file context-hint textareas — same look as profile prompts; box-sizing +
-     resize:vertical keep width:100% inside the container and stop the user from
-     dragging it past the window edge. */
-  #mt-prompt, #ft-prompt{width:100%; max-width:100%; box-sizing:border-box; min-height:70px;
-    font:inherit; color:var(--ink); background:var(--panel);
-    border:1px solid var(--line-strong); border-radius:8px; padding:7px 9px;
-    line-height:1.4; resize:vertical}
-  #mt-prompt:focus, #ft-prompt:focus{outline:2px solid var(--accent); outline-offset:1px}
-  .pform .frow{display:flex; gap:9px; align-items:center; justify-content:flex-end}
-  .pform .frow .est{margin-right:auto; font-size:11px; color:var(--muted)}
-
-  /* Profile sets */
-  .srow{display:flex; align-items:center; gap:10px; padding:9px 0; border-top:1px solid var(--line)}
-  .srow:first-child{border-top:0}
-  .srow kbd{min-width:46px; text-align:center; font-size:12px; flex:0 0 auto}
-  .srow .sbody{flex:1; min-width:0}
-  .srow .sname{font-weight:500}
-  .srow .smeta{color:var(--muted); font-size:12px; margin-top:2px;
-    overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .srow .spill{flex:0 0 auto; font-size:11px; font-weight:600; color:var(--accent);
-    border:1px solid var(--accent); border-radius:999px; padding:2px 10px}
-  kbd.on{background:var(--accent); color:var(--accent-ink); border-color:transparent}
-  .kslist kbd.on{border-color:transparent}
-  .setmembers{display:flex; flex-direction:column; gap:7px; max-height:210px;
-    overflow:auto; margin-bottom:11px; padding:2px}
-  .setmembers label{display:flex; align-items:center; gap:9px; margin:0;
-    font-size:13px; font-weight:400; color:var(--ink); text-transform:none;
-    letter-spacing:0; cursor:pointer}
-  .setmembers .mlang{margin-left:auto; font-size:11px; color:var(--muted)}
-  .setmembers .none{color:var(--muted); font-size:12px}
-
-  .ai{font-size:12px; color:var(--muted); margin:2px 2px 10px; line-height:1.5}
-  .notice{font-size:12px; color:var(--accent); margin:0 2px 10px; min-height:0}
+:root{--tx:#1d1d1f;--mut:rgba(60,60,67,.74);--line:rgba(60,60,67,.12);--fill:rgba(120,120,128,.14);--fill2:rgba(120,120,128,.22);--acc:#0a5a6b;--acc-tx:#fff;--accsel:rgba(10,90,107,.11);
+--win:#fff;--sb:#f3f1ee;--card:#faf9f7;--cardb:rgba(60,60,67,.10);--red:#b3261e;--ok:#1d6b32;--warn:#b45f06;--ctl:#fff;--ctlb:rgba(60,60,67,.18);color-scheme:light}
+@media (prefers-color-scheme: dark){:root{--tx:#f5f5f7;--mut:rgba(235,235,245,.68);--line:rgba(255,255,255,.10);--fill:rgba(120,120,128,.26);--fill2:rgba(120,120,128,.36);--acc:#4cc3d1;--acc-tx:#04222a;--accsel:rgba(76,195,209,.17);
+--win:#1e1e20;--sb:#28282b;--card:#262629;--cardb:rgba(255,255,255,.08);--red:#ff8a80;--ok:#30d158;--warn:#ff9f0a;--ctl:#3a3a3e;--ctlb:rgba(255,255,255,.16);color-scheme:dark}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{font:13px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;background:var(--win);color:var(--tx);-webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none;overflow:hidden}
+input,textarea{user-select:text;-webkit-user-select:text}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--fill2);border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.app{display:flex;height:100vh;width:100vw}
+.sb{width:208px;background:var(--sb);border-right:1px solid var(--line);padding:44px 12px 14px;display:flex;flex-direction:column;flex:none}
+.sb h4{font-size:11px;font-weight:600;color:var(--mut);padding:12px 10px 4px;letter-spacing:.02em}
+.sb{transition:width .24s cubic-bezier(.3,.7,.2,1),padding .24s cubic-bezier(.3,.7,.2,1);overflow:hidden}
+.nav span,.sbf>span{white-space:nowrap;overflow:hidden;transition:opacity .14s ease,width .24s cubic-bezier(.3,.7,.2,1)}
+.sb h4{white-space:nowrap;overflow:hidden;transition:opacity .14s ease,font-size .2s,margin .2s,padding .2s,height .2s}
+.sbtog{margin-left:auto;width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;color:var(--mut);flex:none}
+.sbtog:hover{background:var(--fill);color:var(--tx)}
+.sbtog svg{transition:transform .24s cubic-bezier(.3,.7,.2,1)}
+.sb.compact{width:72px;padding-left:10px;padding-right:10px;padding-top:52px}
+.sb.compact .nav{justify-content:center;padding:0;gap:0}
+.sb.compact .nav span,.sb.compact .sbf>span{opacity:0;width:0}
+.sb.compact h4{opacity:1;font-size:0;height:1px;padding:0;margin:10px 6px;background:var(--line)}
+.sb.compact .sbf{flex-direction:column;gap:8px;padding:8px 0}
+.sb.compact .sbtog{margin:0}
+.sb.compact .sbtog svg{transform:rotate(180deg)}
+@media (prefers-reduced-motion:reduce){.sb,.nav span,.sbf>span,.sb h4,.sbtog svg{transition:none}}
+.nav{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:8px;width:100%;text-align:left}
+.nav:hover{background:var(--fill)}
+.nav.on{background:var(--accsel);color:var(--acc);font-weight:600}
+.nav .i{flex:none}
+.sbf{margin-top:auto;display:flex;align-items:center;gap:10px;padding:8px 6px}
+.sbf img{border-radius:7px}.sbf span{font-weight:600}
+.main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}
+.view{display:none;flex-direction:column;min-height:0;flex:1}
+.view.on{display:flex}
+.vh{padding:26px 32px 12px;flex:none}
+h1{font-size:22px;line-height:28px;font-weight:700;letter-spacing:-.01em}
+h2.dt{font-size:22px;line-height:28px;font-weight:700;letter-spacing:-.01em}
+.scroll{overflow:auto;padding:0 32px 28px;flex:1;min-height:0}
+.cap,.sub,.help{font-size:11.5px;color:var(--mut);line-height:1.3}
+.num{font-variant-numeric:tabular-nums}
+.sec-title{font-size:11.5px;font-weight:600;color:var(--mut);margin:22px 0 6px 2px;letter-spacing:.01em}
+.scroll > .sec-title:first-child{margin-top:0}
+.tag,.badge-beta{font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:5px;background:var(--fill);color:var(--mut);margin-left:6px;vertical-align:1px;letter-spacing:0;text-transform:none}
+section,.card{background:var(--card);border:1px solid var(--cardb);border-radius:10px;overflow:hidden}
+.note,.ai{font-size:11.5px;color:var(--mut);margin:6px 2px 0;line-height:1.45}
+.notice{font-size:12px;color:var(--acc);margin:0 2px 8px;min-height:0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;padding:8px 14px;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row.disabled{opacity:.45;pointer-events:none}
+.row.blk{display:block}
+.row .body,.lab{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.row .label{font-weight:500}
+.row .help{white-space:normal}
+.ctl{display:flex;align-items:center;gap:8px;flex:none}
+.sp{flex:1}
+/* controls */
+button.btn,.row button,.pform button,.addbtn,.hero button,.ob button.btn,.acts button,.fbar button{height:28px;padding:0 12px;border-radius:7px;background:var(--ctl);border:1px solid var(--ctlb);box-shadow:0 1px 0 rgba(0,0,0,.05);font-weight:500;white-space:nowrap;transition:transform .12s}
+button:active{transform:scale(.98)}
+button.primary,button.pri{background:var(--acc)!important;border-color:var(--acc)!important;color:var(--acc-tx);font-weight:600}
+img#appicon:not([src]),img#appicon2:not([src]){visibility:hidden}
+button.ghost,.iconbtn.ghost{background:transparent!important;border-color:transparent!important;box-shadow:none!important;color:var(--acc)}
+button.danger{background:transparent!important;border-color:transparent!important;box-shadow:none!important;color:var(--red)}
+.iconbtn,.clearbtn{font-size:13px}
+/* ЄДИНА ЛОГІКА КНОПОК (05.12): одна висота 28, один радіус 7, один набір значків (svg 16, штрих 1.5). */
+button.primary,button.ghost,button.danger,button.pri,button.iconbtn,button.clearbtn,.pc-back{height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--ctlb);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+button.primary,button.pri{font-weight:600}
+button.iconbtn{padding:0 10px}
+button.clearbtn{width:28px;padding:0;color:var(--mut)!important}
+button.clearbtn:hover{background:var(--fill)!important;color:var(--tx)!important}
+button.danger.clearbtn:hover{color:var(--red)!important}
+.ic{flex:none;display:block}
+.addbtn{width:100%;margin-top:6px;color:var(--acc)}
+button:focus-visible,select:focus-visible,.nav:focus-visible,.item:focus-visible,.lt:focus-visible,.seg button:focus-visible,.toggle:focus-within,summary:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+select{appearance:none;-webkit-appearance:none;font:inherit;color:var(--tx);height:28px;padding:0 26px 0 11px;border-radius:7px;background-color:var(--ctl);border:1px solid var(--ctlb);box-shadow:0 1px 0 rgba(0,0,0,.05);min-width:120px;max-width:260px;cursor:pointer;
+background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='12' viewBox='0 0 10 12'><path d='M2 4.5 5 1.8 8 4.5M2 7.5 5 10.2 8 7.5' fill='none' stroke='%23888' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");background-repeat:no-repeat;background-position:right 9px center}
+select[hidden-ctl]{display:none}
+.toggle{position:relative;width:38px;height:22px;flex:none;display:inline-block}
+.toggle input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:2}
+.toggle .track{position:absolute;inset:0;background:var(--fill2);border-radius:11px;transition:background .15s;pointer-events:none}
+.toggle .knob{position:absolute;top:2px;left:2px;width:18px;height:18px;background:#fff;border-radius:50%;transition:transform .15s;box-shadow:0 1px 3px rgba(0,0,0,.3);pointer-events:none}
+.toggle input:checked + .track{background:var(--acc)}
+.toggle input:checked + .track + .knob{transform:translateX(16px)}
+@media (prefers-color-scheme: dark){.toggle input:checked + .track + .knob{background:#04222a}}
+.seg{display:inline-flex;background:var(--fill);border-radius:7px;padding:2px;gap:2px;height:28px;flex:none}
+.seg button{height:24px!important;padding:0 12px!important;border-radius:5px!important;border:0!important;background:transparent!important;box-shadow:none!important;font-weight:500;color:var(--tx)}
+.seg button.on{background:var(--ctl)!important;box-shadow:0 1px 3px rgba(0,0,0,.18)!important;font-weight:600}
+@media (prefers-color-scheme: dark){.seg button.on{background:rgba(255,255,255,.20)!important}}
+.step{display:inline-flex;align-items:center;height:28px;border:1px solid var(--ctlb);border-radius:7px;background:var(--ctl);overflow:hidden;flex:none}
+.step button{width:28px;height:100%!important;padding:0!important;border:0!important;border-radius:0!important;display:flex;align-items:center;justify-content:center;background:transparent!important;box-shadow:none!important;color:var(--mut);font-size:15px}
+.step span{min-width:70px;text-align:center;font-variant-numeric:tabular-nums;padding:0 4px;white-space:nowrap}
+kbd,.key{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 7px;border-radius:6px;background:var(--ctl);border:1px solid var(--ctlb);box-shadow:0 1px 0 var(--ctlb);font:inherit;font-weight:500;font-size:12px}
+kbd.muted{opacity:.5;border-style:dashed;font-weight:400}
+kbd.on{background:var(--acc);color:var(--acc-tx);border-color:transparent}
+.kg{display:inline-flex;gap:4px}
+.flag{border-radius:50%;flex:none;display:block;object-fit:cover}
+.meter,.plang .meter{display:inline-block;flex:1;min-width:40px;height:6px;border-radius:3px;background:var(--fill2);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--acc);border-radius:3px;width:0;transition:width .2s}
+.meter.over i{background:var(--red)}
+.pbar{height:6px;border-radius:3px;background:var(--fill2);overflow:hidden}
+.pbar i{display:block;height:100%;background:var(--acc);width:0;transition:width .3s}
+.rrow{display:flex;align-items:center;gap:10px}
+.rrow input[type=range]{width:150px;accent-color:var(--acc);cursor:pointer}
+.rrow .rval{font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;min-width:38px;text-align:right}
+textarea,.pform input[type=text]{width:100%;font:inherit;color:var(--tx);background:var(--ctl);border:1px solid var(--ctlb);border-radius:7px;padding:8px 10px;resize:vertical;outline:0;line-height:1.4}
+textarea:focus,.pform input:focus{box-shadow:0 0 0 2px var(--acc)}
+.pform input[type=text]{margin-bottom:10px;height:32px}
+#hint-text{min-height:70px}
+details summary{list-style:none;cursor:pointer}details summary::-webkit-details-marker{display:none}
+.more summary{display:flex;align-items:center;justify-content:space-between;min-height:40px;padding:0 14px;color:var(--acc);font-weight:500}
+.more summary svg{transition:transform .15s}.more[open] summary svg{transform:rotate(90deg)}
+.more[open] summary{border-bottom:1px solid var(--line)}
+.adv>summary{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 4px;font-weight:600}
+.adv>summary svg{transition:transform .15s;color:var(--mut)}.adv[open]>summary svg{transform:rotate(90deg)}
+.adv>summary em{font-style:normal;margin-left:6px;font-weight:400;font-size:11.5px;color:var(--mut)}
+.adv[open]>summary{margin-bottom:6px}
+.st{display:inline-flex;align-items:center;gap:5px;font-weight:500}.st.ok{color:var(--ok)}.st.no{color:var(--warn)}
+.foot{margin-top:20px;text-align:center}.foot a{color:var(--acc);cursor:pointer}
+/* profiles */
+.pgroup{margin-top:14px}.pgroup:first-child{margin-top:0}
+.plang{display:flex;align-items:center;gap:10px;margin:0 2px 6px}
+.plang .name{font-weight:600}
+.plang .count{font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums}
+.prow{display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:44px;border-bottom:1px solid var(--line)}
+.prow:last-child{border-bottom:0}
+.prow .pname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prow .pname.off{color:var(--mut)}
+.pform{margin:0;padding:13px 14px;border-bottom:1px solid var(--line);background:var(--fill)}
+.pform.warn{background:transparent;border:1px solid var(--red);border-radius:10px;margin-top:8px}
+.pform label{display:block;font-size:11px;color:var(--mut);margin:0 0 4px;font-weight:600}
+.pform select{margin-bottom:10px}
+.pform .frow{display:flex;gap:9px;align-items:center;justify-content:flex-end}
+.pform .frow .est{margin-right:auto;font-size:11px;color:var(--mut)}
+.srow{display:flex;align-items:center;gap:10px;padding:8px 14px;min-height:48px;border-bottom:1px solid var(--line)}
+.srow:last-child{border-bottom:0}
+.srow .sbody{flex:1;min-width:0}.srow .sname{font-weight:500}
+.srow .smeta{color:var(--mut);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srow .spill{font-size:11px;font-weight:600;color:var(--acc);border:1px solid var(--acc);border-radius:999px;padding:1px 9px}
+.setmembers{display:flex;flex-direction:column;gap:7px;max-height:210px;overflow:auto;margin-bottom:10px}
+.setmembers label{display:flex;align-items:center;gap:9px;margin:0;font-size:13px;font-weight:400;color:var(--tx)}
+.setmembers .mlang{margin-left:auto;font-size:11px;color:var(--mut)}
+.ksrow{display:flex;align-items:center;gap:10px;min-height:44px;padding:6px 14px;border-bottom:1px solid var(--line)}
+.ksrow:last-child{border-bottom:0}
+.ksrow .kslabel{flex:1;display:flex;align-items:center;gap:10px}
+#lang-hotkeys{background:var(--card);border:1px solid var(--cardb);border-radius:10px;overflow:hidden}
+#lang-hotkeys details{border-top:1px solid var(--line)}
+/* hero */
+.hero{display:flex;align-items:center;gap:20px;padding:18px 20px;border-radius:12px;background:var(--card);border:1px solid var(--cardb)}
+.kbig{min-width:112px;height:76px;border-radius:12px;background:var(--ctl);border:1px solid var(--ctlb);box-shadow:0 2px 0 var(--ctlb),0 6px 14px rgba(0,0,0,.08);display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;padding:10px 12px;flex:none}
+.kbig .kt{font-size:12px;font-weight:500;color:var(--mut)}
+.kbig.rec{border-color:var(--acc);animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.55}}
+@media (prefers-reduced-motion:reduce){.kbig.rec{animation:none}}
+.ht{display:flex;flex-direction:column;gap:3px;flex:1}.ht b{font-size:15px;font-weight:600}
+/* drop */
+.drop{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:24px;border:1.5px dashed var(--ctlb);border-radius:12px;background:var(--card);color:var(--mut)}
+.drop b{color:var(--tx);font-size:15px;font-weight:600}
+.drop button{margin-top:6px}
+.qrow{display:flex;align-items:center;gap:10px;min-height:44px;padding:6px 14px;border-bottom:1px solid var(--line)}
+.qrow:last-child{border-bottom:0}
+.qrow .qn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrow .qs{font-size:11.5px;color:var(--mut);white-space:nowrap}
+.qrow a{color:var(--acc);cursor:pointer;text-decoration:none;font-weight:500}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.pbank{display:flex;gap:6px;margin-top:10px;align-items:center}
+.pbank select{flex:1;min-width:0;max-width:none}
+.pbank input{flex:1;min-width:0;height:28px;border:1px solid var(--ctlb);border-radius:7px;background:var(--ctl);color:var(--tx);padding:0 10px;font:inherit}
+.pbank input:focus{outline:0;box-shadow:0 0 0 2px var(--acc)}
+.hintcnt{margin-top:8px}
+/* history */
+.srch{display:flex;gap:10px;padding:0 32px 14px;flex:none}
+.field{display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;border-radius:7px;background:var(--fill);color:var(--mut);flex:1}
+.field input{flex:1;background:none;border:0;outline:0;font:inherit;color:var(--tx);min-width:0;box-shadow:none}
+.field:focus-within{box-shadow:0 0 0 2px var(--acc)}
+.split{display:flex;flex:1;min-height:0;border-top:1px solid var(--line)}
+.list{width:296px;flex:none;overflow:auto;padding:4px 10px 16px;border-right:1px solid var(--line)}
+.dayh{font-size:11.5px;font-weight:600;color:var(--mut);padding:12px 8px 4px}
+.item{display:flex;gap:10px;align-items:flex-start;width:100%;text-align:left;padding:8px;border-radius:8px}
+.item:hover{background:var(--fill)}.item.on{background:var(--accsel)}
+.item .ti{color:var(--mut);margin-top:1px;flex:none}.item.on .ti{color:var(--acc)}
+.item .tx{display:flex;flex-direction:column;gap:2px;min-width:0}
+.item b{font-weight:500;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.item em{font-style:normal;font-size:11.5px;color:var(--mut)}
+.detail{flex:1;min-width:0;padding:20px 24px;overflow:auto}
+.det{display:flex;flex-direction:column;gap:14px}
+.keepline{margin:0 32px 8px;padding:8px 12px;border-radius:9px;background:var(--card);border:1px solid var(--cardb);font-size:12px;color:var(--mut);line-height:1.45}
+.keepline b{color:var(--tx);font-weight:600}
+.livebadge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:var(--red)}
+.livebadge i{width:7px;height:7px;border-radius:50%;background:var(--red);animation:lv 1.4s ease-in-out infinite}
+@keyframes lv{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.livebadge i{animation:none}}
+.item.live{box-shadow:inset 3px 0 0 var(--red)}
+.det .meta{display:flex;flex-wrap:wrap;gap:6px}
+.det .meta span{font-size:11.5px;padding:2px 8px;border-radius:999px;background:var(--fill);color:var(--mut)}
+.det .orig{font-size:12.5px;line-height:1.55;color:var(--mut);white-space:pre-wrap;user-select:text;-webkit-user-select:text;padding:10px 12px;border-radius:9px;background:var(--card);border:1px solid var(--cardb)}
+.det .lbl{font-size:11px;font-weight:600;color:var(--mut);letter-spacing:.02em}
+#v-dict{position:relative}
+.pcanvas{position:absolute;inset:0;z-index:6;background:var(--win);display:flex;flex-direction:column}
+.pcanvas[hidden]{display:none}
+.pc-head{padding:26px 32px 10px;flex:none;display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.pc-head h1{font-size:20px;font-weight:700}
+.pc-back{padding:0 10px 0 6px;color:var(--acc);font-weight:600;border-color:transparent;gap:4px}
+.pc-back:hover{background:var(--fill)}
+.pc-body{flex:1;min-height:0;overflow:auto;padding:6px 32px 20px;max-width:640px;width:100%}
+.pc-foot{flex:none;padding:12px 32px;border-top:1px solid var(--line);background:var(--win)}
+.pc-adv>summary{cursor:pointer;font-weight:600;color:var(--mut);min-height:30px;display:flex;align-items:center;margin-bottom:8px}
+.pc-adv .penh{margin-top:2px}
+.pcanvas .pform{background:transparent;border:0;padding:0}
+.pc-foot{display:flex;gap:9px;align-items:center;justify-content:flex-end}
+.pc-foot button{height:28px;padding:0 16px;border-radius:7px;background:var(--ctl);border:1px solid var(--ctlb);font-weight:500}
+.pc-foot button.primary{background:var(--acc);color:var(--acc-tx);border-color:transparent}
+.pc-adv>summary{list-style:none}.pc-adv>summary::-webkit-details-marker{display:none}
+.pc-adv>summary svg{transition:transform .15s;margin-right:6px}.pc-adv[open]>summary svg{transform:rotate(90deg)}
+.pcard{display:flex;flex-direction:column;gap:16px}
+.ppart{display:flex;flex-direction:column;gap:6px}
+.ptitle{font-size:12px;font-weight:600}
+.phint{font-size:11.5px;color:var(--mut);line-height:1.4}
+.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pgrid select{width:100%}
+.pcheck{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+.pcheck input{accent-color:var(--acc)}
+.penh{display:flex;flex-direction:column;gap:10px;padding:10px 12px;border-radius:9px;background:var(--card);border:1px solid var(--cardb)}
+.pcard textarea{min-height:44px}
+.pform .pcheck{display:flex;align-items:center;gap:8px;margin:2px 0}
+.pform .pcheck input{margin:0;width:16px;height:16px}
+.penh .pgrid{margin-bottom:8px}
+.turns{display:flex;flex-direction:column;gap:12px}
+.turn{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:start}
+.turn .w{font-size:11.5px;font-weight:600;line-height:1.5;display:flex;flex-direction:column;gap:1px}
+.turn .w .vname{text-align:left;font:inherit;font-weight:600;padding:1px 4px;margin:-1px -4px;border-radius:5px;color:inherit;overflow-wrap:anywhere}
+.turn .w .vname:hover{background:var(--fill)}
+.turn .w .vinp{width:100%;height:22px;font:inherit;font-weight:600;border:1px solid var(--acc);border-radius:5px;background:var(--ctl);color:var(--tx);padding:0 4px;outline:0}
+.turn .w .vunk{font-weight:500;color:var(--warn);white-space:nowrap}
+.turn .w .vasg{text-align:left;font-size:11px;font-weight:500;color:var(--mut);padding:0;white-space:nowrap;align-self:flex-start}
+.turn:hover .w .vasg{color:var(--acc)}
+.turn .w .vasg:hover{text-decoration:underline}
+.turn .w .vsel{height:24px;font-size:11px;width:140px;max-width:none;padding-left:4px}
+.turn .w em{font-style:normal;font-weight:400;color:var(--mut);font-variant-numeric:tabular-nums}
+.turn .x{font-size:13px;line-height:1.55;user-select:text;-webkit-user-select:text}
+.turn.v0 .w{color:var(--acc)}.turn.v1 .w{color:var(--warn)}.turn.v2 .w{color:var(--ok)}.turn.v3 .w{color:var(--red)}
+.voices{display:flex;flex-wrap:wrap;gap:6px}
+.det .body{font-size:13px;line-height:1.6;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+.acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px}
+.empty{color:var(--mut);padding:28px 8px;text-align:center;line-height:1.5}
+/* onboarding */
+.ob{display:none;position:fixed;inset:0;background:var(--win);flex-direction:column;z-index:20}
+.ob.on{display:flex}
+.obc{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:32px 120px 8px;text-align:center;overflow:auto}
+.obc .card{width:100%;text-align:left;margin-top:8px}
+.lead{color:var(--mut);font-size:13px;max-width:440px}
+.appimg{width:72px;height:72px;border-radius:16px;box-shadow:0 6px 18px rgba(0,0,0,.2)}
+.obf{display:flex;align-items:center;gap:10px;padding:16px 32px 22px;position:relative}
+.obf .btn{height:32px!important;padding:0 18px!important}
+.dots{display:flex;gap:6px;position:absolute;left:50%;transform:translateX(-50%);bottom:34px}
+.dots i{width:7px;height:7px;border-radius:50%;background:var(--fill2)}.dots i.on{background:var(--acc)}
+.kbig.big{width:168px;height:112px;padding:14px 16px;margin:6px 0}
+.try{width:100%;display:flex;flex-direction:column;gap:6px;text-align:left}
+.try textarea{height:64px;min-height:64px;resize:none;background:var(--card)}
+.lnk{color:var(--acc);font-weight:500;margin-top:2px}
+.lgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;width:100%;max-width:440px;margin-top:4px}
+.lt{display:flex;align-items:center;gap:12px;height:48px;padding:0 14px;border-radius:10px;background:var(--card);border:1px solid var(--cardb);text-align:left;font-weight:500}
+.lt.on{border-color:var(--acc);background:var(--accsel);box-shadow:inset 0 0 0 1px var(--acc)}
+.confirm{display:none;align-items:center;gap:8px}
+.confirm.on{display:flex}
+.kslist{background:var(--card);border:1px solid var(--cardb);border-radius:10px;overflow:hidden}
 </style>
 </head>
 <body>
-  <!-- ── Main screen ──────────────────────────────────────────────────────── -->
-  <div id="screen-main" class="screen on">
-    <header class="root"><h1 data-i18n="settings">Settings</h1><span class="sub">Pysar</span></header>
+<div class="app" id="app">
+<aside class="sb" id="sb">
+  <h4 data-i18n="v4.work">Робота</h4>
+  <button class="nav on" data-v="hist"><svg class="i" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.4 1.6"/></svg><span data-i18n="v4.nav.hist">Історія</span></button>
+  <h4 data-i18n="settings">Налаштування</h4>
+  <button class="nav" data-v="dict"><svg class="i" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="1.8" width="4.8" height="8" rx="2.4"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg><span data-i18n="sec.dictation">Диктовка</span></button>
+  <button class="nav" data-v="meet"><svg class="i" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8h1.6M5 5.2v5.6M8 2.8v10.4M11 5.2v5.6M12.4 8H14"/></svg><span data-i18n="v4.nav.meet">Зустрічі й файли</span></button>
+  <button class="nav" data-v="sys"><svg class="i" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/></svg><span data-i18n="sec.system">Система</span></button>
+  <div class="sbf"><img id="appicon" width="28" height="28" alt=""><span>Писар</span><button class="sbtog" id="sb-tog" type="button" aria-label="Згорнути панель"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M6 3.4v9.2M10.6 6.6 9.2 8l1.4 1.4"/></svg></button></div>
+</aside>
+<main class="main" id="main">
 
-    <div class="sec-title" data-i18n="sec.audio">Audio</div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="mic.label">Microphone</div>
-          <div class="help" data-i18n="mic.help">Input device used for dictation</div></div>
-        <select id="mic"></select>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.recordings">Recordings</div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="save.label">Save recordings</div>
-          <div class="help" data-i18n="save.help">Keep each WAV on disk so a failed run is recoverable</div></div>
-        <label class="toggle"><input type="checkbox" id="save">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" id="keep-row">
-        <div class="body"><div class="label" data-i18n="keep.label">Keep last</div>
-          <div class="help" data-i18n="keep.help">Older recordings are deleted automatically</div></div>
-        <select id="keep"></select>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="folder.label">Storage folder</div>
-          <div class="help" id="rec-path"></div></div>
-        <button id="open-folder" data-i18n="folder.open">Open</button>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.dataset">Voice dataset</div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="dataset.label">Collect voice dataset</div>
-          <div class="help" data-i18n="dataset.help">Archive every dictation full-band with its transcript, to train your own voice</div></div>
-        <label class="toggle"><input type="checkbox" id="dataset">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" id="dataset-row">
-        <div class="body"><div class="label" data-i18n="dataset.folder">Dataset folder</div>
-          <div class="help" id="ds-path"></div></div>
-        <button id="open-dataset" data-i18n="folder.open">Open</button>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.dictation">Dictation</div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="dict.mode">Dictation mode</div>
-          <div class="help" style="white-space:normal" data-i18n="dict.modeHelp">Batch transcribes the whole clip at the end; streaming types each sentence as you speak</div></div>
-        <select id="dictmode"></select>
-      </div>
-      <div class="row nav" id="go-profiles">
-        <div class="body"><div class="label" data-i18n="profiles.nav">Speech profiles</div>
-          <div class="help" id="prof-sub">Prompt-priming for better recognition</div></div>
-        <span class="chev">›</span>
-      </div>
-      <div class="row nav" id="go-hotkeys">
-        <div class="body"><div class="label" data-i18n="hotkeys.nav">Hotkeys</div>
-          <div class="help" data-i18n="hotkeys.navHelp">Dictation, language and profile sets</div></div>
-        <span class="chev">›</span>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.meeting">Meetings &amp; calls</div>
-    <section>
-      <div class="row nav" id="go-meeting">
-        <div class="body"><div class="label" data-i18n="meeting.nav">Transcribe everything</div>
-          <div class="help" data-i18n="meeting.navHelp">Meetings &amp; calls into a live transcript</div></div>
-        <span class="chev">›</span>
-      </div>
-      <div class="row nav" id="go-ft">
-        <div class="body"><div class="label" data-i18n="ft.nav">Transcribe a file</div>
-          <div class="help" data-i18n="ft.navHelp">Audio or video file into a transcript, in the background</div></div>
-        <span class="chev">›</span>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.enhance">Enhance</div>
-    <section>
-      <div class="row nav" id="go-enhance">
-        <div class="body"><div class="label"><span data-i18n="enhance.nav">Text enhancement</span><span
-          class="badge-beta" data-i18n="badge.beta">Beta</span></div>
-          <div class="help" data-i18n="enhance.navHelp">Post-dictation LLM styling via Ollama</div></div>
-        <span class="chev">›</span>
-      </div>
-    </section>
-
-    <div class="sec-title" data-i18n="sec.system">System</div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="theme.label">Appearance</div>
-          <div class="help" data-i18n="theme.help">Window theme — follow macOS, or force light / dark</div></div>
-        <select id="theme"></select>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="applang.label">App language</div>
-          <div class="help" data-i18n="applang.help">Language of the copied AI prompt</div></div>
-        <select id="lang"></select>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="login.label">Launch at login</div>
-          <div class="help" data-i18n="login.help">Start Pysar automatically when you log in</div></div>
-        <label class="toggle"><input type="checkbox" id="login">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-    </section>
+<!-- ═════════ ІСТОРІЯ ═════════ -->
+<div class="view on" id="v-hist">
+  <header class="vh"><h1 data-i18n="v4.nav.hist">Історія</h1></header>
+  <div class="srch">
+    <label class="field"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.2 3.2"/></svg><input id="h-q" data-i18n-ph="v4.hist.search" placeholder="Шукати в диктовках і зустрічах" aria-label="Search"></label>
+    <div class="seg" id="h-kind"><button class="on" data-k="all" data-i18n="v4.hist.all">Усе</button><button data-k="dict" data-i18n="v4.hist.dict">Диктовки</button><button data-k="meet" data-i18n="v4.hist.meet">Зустрічі</button></div>
   </div>
+  <div class="keepline" id="h-keep"></div>
+  <div class="split">
+    <div class="list" id="h-list"></div>
+    <div class="detail" id="h-detail"></div>
+  </div>
+</div>
 
-  <!-- ── Profiles screen (drill-in) ───────────────────────────────────────── -->
-  <div id="screen-profiles" class="screen">
-    <header>
-      <span class="back" id="back">
-        <svg viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5L3 6l4.5 4.5"
-          stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
-          stroke-linejoin="round"/></svg><span data-i18n="back">Settings</span></span>
-      <h1 data-i18n="pscreen.title">Speech profiles</h1>
-    </header>
-    <div class="ai" data-i18n="pscreen.ai">A profile is one natural sentence that primes whisper toward your
-      real vocabulary — names, jargon, English terms inside Ukrainian. Toggle the ones
-      that fit what you're dictating; the meter shows how much of whisper's prompt
-      budget each language uses.</div>
-    <div class="notice" id="notice"></div>
-    <div id="groups"></div>
+<!-- ═════════ ДИКТОВКА ═════════ -->
+<div class="view" id="v-dict">
+  <header class="vh"><h1 data-i18n="sec.dictation">Диктовка</h1></header>
+  <div class="scroll" id="sc-dict">
+    <section class="hero">
+      <div class="kbig" id="kbig"><span class="kt" data-i18n="v4.hk.key">клавіша</span><kbd id="hk-toggle" style="min-width:60px;height:30px;font-size:14px"></kbd></div>
+      <div class="ht"><b data-i18n="hotkey.help">Тап — почати, ще тап — зупинити</b><span class="cap" data-i18n="hotkey.label">Клавіша диктовки</span></div>
+      <button class="primary" id="hk-toggle-btn" data-i18n="hotkey.change">Змінити…</button>
+    </section>
 
-    <div class="sec-title" data-i18n="psec.sets">Profile sets</div>
-    <div class="ai" data-i18n="sets.help">Press ⌃⌥‹digit› to switch a whole set of profiles on at once.</div>
-    <div id="sets"></div>
-
-    <div class="sec-title" data-i18n="psec.ai">Build profiles with your AI</div>
+    <div class="sec-title" data-i18n="v4.dict.how">Як диктувати</div>
     <section>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="copyai.label">Copy AI prompt</div>
-          <div class="help" style="white-space:normal" data-i18n="copyai.help">Copies a ready prompt. Paste it into
-            ChatGPT / Gemini / Claude — it knows you from your chats and writes profiles as
-            JSON, which you then import below.</div></div>
-        <button id="copy-ai" data-i18n="copyai.btn">Copy</button>
+        <div class="body"><div class="label" data-i18n="dict.mode">Режим диктовки</div>
+          <div class="help" data-i18n="dict.modeHelp">Звичайний — розпізнає весь запис у кінці</div></div>
+        <select id="dictmode" data-seg></select>
+      </div>
+    </section>
+
+    <div class="sec-title" data-i18n="langhk.label">Мови швидкого перемикання</div>
+    <div id="lang-hotkeys"></div>
+    <div class="note" data-i18n="langhk.help">Перемикай мову розпізнавання з будь-якого застосунку.</div>
+
+    <div class="sec-title" data-i18n="pscreen.title">Профілі для мови</div>
+    <div class="ai" data-i18n="pscreen.ai" style="margin:0 2px 8px">Профіль — одне природне речення, яке підштовхує розпізнавання до твоєї лексики.</div>
+    <div class="notice" id="notice"></div>
+    <span id="prof-sub" hidden></span>
+    <div id="groups"></div>
+    <div class="pcanvas" id="pcanvas" hidden></div>
+
+    <section style="margin-top:12px">
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="copyai.label">Скопіювати промпт для AI</div>
+          <div class="help" data-i18n="copyai.help">Встав у ChatGPT / Gemini / Claude — він напише профілі як JSON, які ти імпортуєш нижче.</div></div>
+        <button class="ghost" id="copy-ai" data-i18n="copyai.btn">Скопіювати</button>
       </div>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="import.label">Import profiles</div>
-          <div class="help" data-i18n="import.help">Paste the JSON your AI returned</div></div>
-        <button id="import-toggle" data-i18n="import.btn">Import…</button>
+        <div class="body"><div class="label" data-i18n="import.label">Імпорт профілів</div>
+          <div class="help" data-i18n="import.help">Встав JSON, який повернув AI</div></div>
+        <button class="ghost" id="import-toggle" data-i18n="import.btn">Імпорт…</button>
       </div>
       <div id="import-panel" hidden>
-        <div class="pform" style="margin:0 0 8px">
-          <label data-i18n="import.paste">Paste JSON here</label>
+        <div class="pform">
+          <label data-i18n="import.paste">Встав JSON сюди</label>
           <textarea id="import-text" placeholder='[{"name":"…","language":"uk","prompt":"…"}]'></textarea>
-          <div class="frow">
-            <button class="ghost" id="import-cancel" data-i18n="import.cancel">Cancel</button>
-            <button class="primary" id="import-do" data-i18n="import.do">Import</button>
+          <div class="frow" style="margin-top:10px">
+            <button class="ghost" id="import-cancel" data-i18n="import.cancel">Скасувати</button>
+            <button class="primary" id="import-do" data-i18n="import.do">Імпортувати</button>
           </div>
         </div>
-        <div id="import-conflict" class="pform warn" hidden style="margin:0">
-          <div id="import-conflict-msg"></div>
+        <div id="import-conflict" class="pform warn" hidden style="margin:10px">
+          <div id="import-conflict-msg" style="margin-bottom:10px"></div>
           <div class="frow">
-            <button class="ghost" id="import-conflict-cancel" data-i18n="import.conflict.cancel">Cancel</button>
-            <button class="primary" id="import-conflict-overwrite" data-i18n="import.conflict.overwrite">Overwrite</button>
+            <button class="ghost" id="import-conflict-cancel" data-i18n="import.conflict.cancel">Скасувати</button>
+            <button class="primary" id="import-conflict-overwrite" data-i18n="import.conflict.overwrite">Перезаписати</button>
           </div>
         </div>
       </div>
     </section>
-  </div>
 
-  <!-- ── Hotkeys screen (drill-in) ────────────────────────────────────────── -->
-  <div id="screen-hotkeys" class="screen">
-    <header>
-      <span class="back" id="back-hk">
-        <svg viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5L3 6l4.5 4.5"
-          stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
-          stroke-linejoin="round"/></svg><span data-i18n="back">Settings</span></span>
-      <h1 data-i18n="hkscreen.title">Hotkeys</h1>
-    </header>
-    <section>
+    <div class="sec-title" data-i18n="psec.sets">Набори профілів</div>
+    <div id="sets"></div>
+    <div class="note" data-i18n="sets.help">⌃⌥‹цифра› вмикає весь набір профілів одразу.</div>
+    <div id="set-shortcuts" style="margin-top:8px"></div>
+
+    <div class="sec-title"><span data-i18n="enhance.nav">Покращення тексту</span><span class="badge-beta" data-i18n="badge.beta">Beta</span></div>
+    <div id="screen-enhance">
+      <div class="help" id="enh-warn" style="display:none;color:var(--red);margin:0 2px 8px"></div>
+      <section>
+        <div class="row">
+          <div class="body"><div class="label" data-i18n="enhance.enable.label">Увімкнути LLM-стилізацію</div>
+            <div class="help" data-i18n="enhance.enable.help">Обробляти кожну диктовку через Ollama</div></div>
+          <label class="toggle"><input type="checkbox" id="enh-enabled"><span class="track"></span><span class="knob"></span></label>
+        </div>
+        <div class="row">
+          <div class="body"><div class="label" data-i18n="enhance.style.label">Стиль</div></div>
+          <select id="enh-style"></select>
+        </div>
+        <div class="row">
+          <div class="body"><div class="label" data-i18n="enhance.model.label">Модель</div></div>
+          <select id="enh-model"></select>
+        </div>
+      </section>
+      <div class="note" id="enh-status"></div>
+      <div class="note" data-i18n="enhance.profilesNote"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════ ЗУСТРІЧІ Й ФАЙЛИ ═════════ -->
+<div class="view" id="v-meet">
+  <header class="vh"><h1 data-i18n="v4.nav.meet">Зустрічі й файли</h1></header>
+  <div class="scroll" id="sc-meet">
+    <div id="screen-ft">
+    <div class="help" id="ft-warn" style="display:none;color:var(--red);margin:0 2px 8px"></div>
+    <section class="drop">
+      <svg width="28" height="28" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 11V3M4.8 6.2 8 3l3.2 3.2M3 12.8h10"/></svg>
+      <b data-i18n="v4.ft.drop">Додай аудіо чи відео</b>
+      <span class="cap" data-i18n="ft.pick.help">Файли чи тека — тека скануватиметься на медіа</span>
+      <button class="primary" id="ft-pick" data-i18n="ft.pick.btn">Вибрати файли…</button>
+    </section>
+
+    <section id="ft-queue-sec" style="display:none;margin-top:20px">
       <div class="row">
-        <div class="body"><div class="label" data-i18n="hotkey.label">Dictation hotkey</div>
-          <div class="help" data-i18n="hotkey.help">Tap to start, tap again to stop</div></div>
-        <div class="hkcap"><kbd id="hk-toggle"></kbd>
-          <button class="iconbtn ghost" id="hk-toggle-btn" data-i18n="hotkey.change">Change…</button></div>
+        <div class="lab"><span id="ft-qstatus" style="font-weight:500"></span></div>
+        <div class="ctl"><button class="ghost" id="ft-pause"></button><button class="ghost" id="ft-cancel-all" data-i18n="ft.cancelAll">Скасувати все</button></div>
       </div>
-      <div class="row" style="display:block">
-        <div class="label" data-i18n="langhk.label">Language shortcuts</div>
-        <div class="help" style="white-space:normal" data-i18n="langhk.help">Switch the decode language
-          anywhere, without opening the menu. Use any key with ⌃⌥⌘⇧ held, or a key
-          that types nothing on its own (Caps Lock, a modifier, an F-key).</div>
-        <div class="kslist" id="lang-hotkeys"></div>
+      <div style="padding:0 14px 8px"><div class="pbar"><i id="ft-bar"></i></div></div>
+      <div id="ft-qlist"></div>
+    </section>
+    </div>
+
+    <div class="sec-title" data-i18n="meeting.nav">Запис зустрічі</div>
+    <div class="note" style="margin:0 2px 6px" data-i18n="mscreen.intro"></div>
+    <section>
+      <div class="row"><div class="body"><div class="label" data-hx="showwin">Показувати вікно зустрічі</div>
+        <div class="help" data-hx="showwin.h">Острів із текстом, що дописується. Вимкнено — запис іде тихо, текст видно лише в Історії.</div></div>
+        <label class="toggle"><input type="checkbox" id="mt-showwin"><span class="track"></span><span class="knob"></span></label></div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="meeting.mic.label">Мій мікрофон</div>
+          <div class="help" data-i18n="meeting.mic.help"></div></div>
+        <label class="toggle"><input type="checkbox" id="mt-mic"><span class="track"></span><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="meeting.save.label">Зберігати текст у файл</div>
+          <div class="help" data-i18n="meeting.save.help"></div></div>
+        <label class="toggle"><input type="checkbox" id="mt-save"><span class="track"></span><span class="knob"></span></label>
       </div>
     </section>
 
-    <div class="sec-title" data-i18n="psec.sethk">Profile-set shortcuts</div>
-    <div class="ai" data-i18n="setshk.help">Each set is switched on with ⌃⌥‹digit›. Manage the sets in Speech profiles.</div>
-    <div id="set-shortcuts"></div>
-  </div>
-
-  <!-- ── Transcribe-everything screen (drill-in) ──────────────────────────── -->
-  <div id="screen-meeting" class="screen">
-    <header>
-      <span class="back" id="back-mt">
-        <svg viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5L3 6l4.5 4.5"
-          stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
-          stroke-linejoin="round"/></svg><span data-i18n="back">Settings</span></span>
-      <h1 data-i18n="mscreen.title">Transcribe everything</h1>
-    </header>
-    <div class="ai" data-i18n="mscreen.intro">System audio (and the mic) are recognized
-      locally and stream into the transcript window. Start and stop from the menu-bar
-      item; this screen is settings only.</div>
+    <div class="sec-title" data-i18n="v4.recLang">Мова розпізнавання</div>
     <section>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.mic.label">Capture microphone</div>
-          <div class="help" data-i18n="meeting.mic.help">Along with system audio; off — system only</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-mic">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.onTop.label">Window always on top</div>
-          <div class="help" data-i18n="meeting.onTop.help">Keep the transcript above other windows</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-ontop">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.lang.label">Transcription language</div>
-          <div class="help" data-i18n="meeting.lang.help">Defaults to the dictation language</div></div>
+        <div class="body"><div class="label" data-i18n="v4.meetings">Зустрічі</div></div>
         <select id="mt-lang"></select>
       </div>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.source.label">Speaker separation</div>
-          <div class="help" style="white-space:normal" data-i18n="meeting.source.help">Who is speaking</div></div>
-        <select id="mt-source"></select>
-      </div>
-      <div class="row" id="mt-spk-row">
-        <div class="body"><div class="label" data-i18n="diar.speakers.label">How many voices</div>
-          <div class="help" style="white-space:normal" data-i18n="diar.speakers.help">If you remember
-            the number, say it — the split will hold to it</div></div>
-        <select id="mt-spk"></select>
-      </div>
-      <div class="row" id="mt-diarmic-row">
-        <div class="body"><div class="label" data-i18n="diar.mic.label">Look for voices in the mic too</div>
-          <div class="help" style="white-space:normal" data-i18n="diar.mic.help">Off: everything from
-            your mic is you. On: when two people spoke into the same mic</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-diarmic">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" id="mt-diar-box" style="display:block">
-        <div class="help" id="mt-diar-status" style="white-space:normal; margin:0 2px 8px"></div>
-        <button id="mt-diar-install"></button>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="thermal.label">Protect the Mac from overheating</div>
-          <div class="help" style="white-space:normal" data-i18n="thermal.meetingScope">Only while
-            splitting voices after Stop — a live recording is never paused</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-thermal-on">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" id="mt-thermal-row">
-        <div class="body"><div class="label" data-i18n="thermal.level">When to pause</div>
-          <div class="help" data-i18n="thermal.shared">The threshold is shared by meetings and files</div></div>
-        <select id="mt-thermal"></select>
-      </div>
-    </section>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.save.label">Save transcript to file</div>
-          <div class="help" data-i18n="meeting.save.help">Markdown in the transcripts folder</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-save">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.keep.label">Keep meeting recordings</div>
-          <div class="help" style="white-space:normal" data-i18n="meeting.keep.help">Meeting audio in the meetings folder; older sessions are deleted automatically</div></div>
-        <select id="mt-keep"></select>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.audioFolder.label">Audio recordings folder</div>
-          <div class="help" id="mt-audio-path"></div></div>
-        <button id="mt-audio-open" data-i18n="folder.open">Open</button>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.hidden.label">Record without the window</div>
-          <div class="help" data-i18n="meeting.hidden.help">Transcript is written to the file; the island stays hidden</div></div>
-        <label class="toggle"><input type="checkbox" id="mt-hidden">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" style="display:block">
-        <div class="label" data-i18n="meeting.opacity.label">Island transparency</div>
-        <div class="help" data-i18n="meeting.opacity.help">Glassiness of the floating transcript island</div>
-        <div class="rrow" style="margin-top:8px">
-          <input type="range" id="mt-opacity" min="0" max="100" step="5">
-          <span class="rval" id="mt-opacity-val"></span>
-        </div>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="folder.label">Storage folder</div>
-          <div class="help" id="mt-path"></div></div>
-        <div class="rrow">
-          <button id="mt-choose" data-i18n="ft.out.choose">Change…</button>
-          <button id="mt-reset" class="ghost" data-i18n="ft.out.reset">Use default</button>
-          <button id="mt-open" data-i18n="meeting.openFolder">Open folder</button>
-        </div>
-      </div>
-    </section>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.promptSrc.label">Context source</div>
-          <div class="help" data-i18n="meeting.promptSrc.help">Dictation profiles of the active language, or a custom hint</div></div>
-        <select id="mt-prompt-src"></select>
-      </div>
-      <div class="row" style="display:block">
-        <div class="label" data-i18n="meeting.prompt.label">Context hint</div>
-        <div class="help" style="white-space:normal" data-i18n="meeting.prompt.help">Names, terms, jargon — biases recognition</div>
-        <textarea id="mt-prompt" style="margin-top:8px"></textarea>
-        <div class="plang" style="margin-top:8px">
-          <div class="meter" id="mt-meter"><i></i></div>
-          <span class="count" id="mt-count">0/224</span>
-        </div>
-        <div class="pbank" style="display:flex; gap:6px; margin-top:8px; align-items:center">
-          <select id="mt-pbank" style="flex:1; min-width:0"></select>
-          <input id="mt-pname" style="width:120px">
-          <button type="button" id="mt-psave" class="ghost"></button>
-          <button type="button" id="mt-pdel" class="danger"></button>
-        </div>
-      </div>
-    </section>
-  </div>
-
-  <!-- ── File-transcription screen (drill-in) ─────────────────────────────── -->
-  <div id="screen-ft" class="screen">
-    <header>
-      <span class="back" id="back-ft">
-        <svg viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5L3 6l4.5 4.5"
-          stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
-          stroke-linejoin="round"/></svg><span data-i18n="back">Settings</span></span>
-      <h1 data-i18n="ft.title">Transcribe a file</h1>
-    </header>
-    <div class="ai" data-i18n="ft.intro">Pick a video or audio file — it is decoded and
-      recognized locally in the background. The result is a Markdown transcript with
-      timecodes in the transcripts folder.</div>
-    <div class="help" id="ft-warn" style="display:none; white-space:normal;
-      color:var(--danger); margin:0 2px 10px"></div>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="ft.lang.label">Transcription language</div>
-          <div class="help" data-i18n="ft.lang.help">The language spoken in the file</div></div>
+        <div class="body"><div class="label" data-i18n="v4.files">Файли</div></div>
         <select id="ft-lang"></select>
       </div>
     </section>
+
+    <div class="sec-title" data-i18n="v4.voices">Голоси</div>
     <section>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="ft.ctx.label">Context source</div>
-          <div class="help" data-i18n="ft.ctx.help">Speech profiles of the file's language, or a custom hint</div></div>
-        <select id="ft-prompt-src"></select>
+        <div class="body"><div class="label" data-i18n="meeting.source.label">Голоси у зустрічах</div>
+          <div class="help" data-i18n="meeting.source.help"></div></div>
+        <select id="mt-source"></select>
       </div>
-      <div class="row" style="display:block">
-        <div class="label" data-i18n="ft.prompt.label">Context hint</div>
-        <div class="help" style="white-space:normal" data-i18n="ft.prompt.help">Topics, names, terms — in your own words; biases recognition</div>
-        <textarea id="ft-prompt" style="margin-top:8px"></textarea>
-        <div class="plang" style="margin-top:8px">
-          <div class="meter" id="ft-meter"><i></i></div>
-          <span class="count" id="ft-count">0/224</span>
-        </div>
-        <div class="pbank" style="display:flex; gap:6px; margin-top:8px; align-items:center">
-          <select id="ft-pbank" style="flex:1; min-width:0"></select>
-          <input id="ft-pname" style="width:120px">
-          <button type="button" id="ft-psave" class="ghost"></button>
-          <button type="button" id="ft-pdel" class="danger"></button>
-        </div>
-        <div class="help" id="ft-example" style="white-space:normal; margin-top:2px"
-          data-i18n="ft.prompt.example">Example: “A webinar about Claude Code: MCP, subagents,
-          skills; speaker — Lex”. Just list the topics, names and terms heard in the file.</div>
+      <div class="row" id="mt-spk-row">
+        <div class="body"><div class="label" data-i18n="diar.speakers.label">Скільки голосів</div>
+          <div class="help" data-i18n="diar.speakers.help"></div></div>
+        <select id="mt-spk" data-step></select>
       </div>
-    </section>
-    <section>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="ft.pick.label">Media files</div>
-          <div class="help" data-i18n="ft.pick.help">Files or a folder — a folder is
-            scanned for media recursively</div></div>
-        <button id="ft-pick" data-i18n="ft.pick.btn">Choose files…</button>
-      </div>
-      <div class="help" id="ft-need" style="display:none; white-space:normal;
-        color:var(--danger); margin:2px 2px 8px" data-i18n="ft.needPrompt">Type a context
-        hint above or switch the source to “Auto” — file picking is blocked.</div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="ft.out.label">Storage folder</div>
-          <div class="help" id="ft-path"></div></div>
-        <div class="rrow">
-          <button id="ft-choose" data-i18n="ft.out.choose">Change…</button>
-          <button id="ft-reset" class="ghost" data-i18n="ft.out.reset">Use default</button>
-          <button id="ft-open" data-i18n="meeting.openFolder">Open folder</button>
-        </div>
+      <div class="row" id="mt-diarmic-row">
+        <div class="body"><div class="label" data-i18n="diar.mic.label">Шукати голоси й у мікрофоні</div>
+          <div class="help" data-i18n="diar.mic.help"></div></div>
+        <label class="toggle"><input type="checkbox" id="mt-diarmic"><span class="track"></span><span class="knob"></span></label>
       </div>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="meeting.diar.label">Split speakers after recording</div>
-          <div class="help" style="white-space:normal" data-i18n="ft.diar.help">Adds a second file with
-            the text split by voice; the transcript itself is unchanged</div></div>
+        <div class="body"><div class="label" data-i18n="ft.diar.label">Голоси у файлах</div>
+          <div class="help" data-i18n="ft.diar.help"></div></div>
         <select id="ft-diar"></select>
       </div>
       <div class="row" id="ft-spk-row">
-        <div class="body"><div class="label" data-i18n="diar.speakers.label">How many voices</div>
-          <div class="help" style="white-space:normal" data-i18n="diar.speakers.help">If you remember
-            the number, say it — the split will hold to it</div></div>
-        <select id="ft-spk"></select>
+        <div class="body"><div class="label" data-i18n="diar.speakers.label">Скільки голосів</div></div>
+        <select id="ft-spk" data-step></select>
       </div>
-      <div class="row" id="ft-diar-box" style="display:block">
-        <div class="help" id="ft-diar-status" style="white-space:normal; margin:0 2px 8px"></div>
-        <button id="ft-diar-install"></button>
-      </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="thermal.label">Protect the Mac from overheating</div>
-          <div class="help" style="white-space:normal" data-i18n="thermal.filesScope">File
-            transcription may pause at any moment</div></div>
-        <label class="toggle"><input type="checkbox" id="ft-thermal-on">
-          <span class="track"></span><span class="knob"></span></label>
-      </div>
-      <div class="row" id="ft-thermal-row">
-        <div class="body"><div class="label" data-i18n="thermal.level">When to pause</div>
-          <div class="help" data-i18n="thermal.shared">The threshold is shared by meetings and files</div></div>
-        <select id="ft-thermal"></select>
+      <div class="row blk" id="mt-diar-box">
+        <div class="help" id="mt-diar-status" style="margin-bottom:8px"></div>
+        <button class="ghost" id="mt-diar-install"></button>
       </div>
     </section>
-    <section id="ft-queue-sec" style="display:none">
-      <div class="row" style="display:block">
-        <div class="rrow" style="justify-content:space-between; align-items:center">
-          <div class="label" id="ft-qstatus"></div>
-          <div class="rrow">
-            <button id="ft-pause"></button>
-            <button id="ft-cancel-all" data-i18n="ft.cancelAll">Cancel all</button>
-          </div>
-        </div>
-        <div class="pbar" style="margin-top:10px"><i id="ft-bar"></i></div>
-        <div id="ft-qlist" style="margin-top:6px"></div>
-      </div>
-    </section>
-  </div>
 
-  <!-- ── Enhance screen (drill-in) ─────────────────────────────────────────── -->
-  <div id="screen-enhance" class="screen">
-    <header>
-      <span class="back" id="back-enh">
-        <svg viewBox="0 0 12 12" fill="none"><path d="M7.5 1.5L3 6l4.5 4.5"
-          stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
-          stroke-linejoin="round"/></svg><span data-i18n="back">Settings</span></span>
-      <h1><span data-i18n="enhance.nav">Text enhancement</span><span class="badge-beta" data-i18n="badge.beta">Beta</span></h1>
-    </header>
-    <div class="help" style="white-space:normal; margin:0 2px 10px" data-i18n="enhance.betaNote">
-      Still in development — quality and behavior may change between versions.</div>
-    <div class="help" id="enh-warn" style="display:none; white-space:normal;
-      color:var(--danger); margin:0 2px 10px"></div>
+    <div class="sec-title" data-i18n="v4.hints">Підказки для розпізнавання</div>
     <section>
       <div class="row">
-        <div class="body"><div class="label" data-i18n="enhance.enable.label">Enable LLM styling</div>
-          <div class="help" data-i18n="enhance.enable.help">Post-process every dictation through Ollama</div></div>
-        <label class="toggle"><input type="checkbox" id="enh-enabled">
-          <span class="track"></span><span class="knob"></span></label>
+        <div class="body"><div class="label" data-i18n="hint.src.label">Звідки брати підказки</div>
+          <div class="help" data-i18n="hint.src.help"></div></div>
+        <select id="hint-src" data-seg></select>
       </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="enhance.style.label">Style</div>
-          <div class="help" data-i18n="enhance.style.help">Built-in preset or custom from your speech profiles</div></div>
-        <select id="enh-style"></select>
+      <div class="row blk" id="hint-own">
+        <div class="label" data-i18n="hint.text.label">Про що запис: теми, імена, терміни</div>
+        <textarea id="hint-text" style="margin-top:8px"></textarea>
+        <div class="plang hintcnt"><div class="meter" id="hint-meter"><i></i></div><span class="count" id="hint-count"></span></div>
+        <div class="pbank"><select id="hint-bank"></select><button type="button" class="ghost" id="hint-saveas"></button><button type="button" class="ghost clearbtn" id="hint-del"></button></div>
+        <div class="pbank" id="hint-namebar" style="display:none"><input id="hint-name" type="text"><button type="button" class="primary" id="hint-save"></button><button type="button" class="ghost clearbtn" id="hint-cancel"></button></div>
+        <div class="help" id="hint-example" style="margin-top:8px" data-i18n="hint.example"></div>
       </div>
-      <div class="row">
-        <div class="body"><div class="label" data-i18n="enhance.model.label">Model</div>
-          <div class="help" data-i18n="enhance.model.help">Ollama model that rewrites the text</div></div>
-        <select id="enh-model"></select>
-      </div>
-      <div class="help" id="enh-status" style="margin:6px 2px 0"></div>
     </section>
-    <div class="help" style="white-space:normal; margin:10px 2px 0" data-i18n="enhance.profilesNote">
-      "Custom" style uses the style field of your active speech profiles.</div>
   </div>
+</div>
+
+<!-- ═════════ СИСТЕМА ═════════ -->
+<div class="view" id="v-sys">
+  <header class="vh"><h1 data-i18n="sec.system">Система</h1></header>
+  <div class="scroll" id="sc-sys">
+    <div class="sec-title" data-hx="g.general">Загальне</div>
+    <section>
+      <div class="row"><div class="body"><div class="label" data-i18n="mic.label">Мікрофон</div>
+        <div class="help" data-i18n="mic.help"></div></div><select id="mic"></select></div>
+      <div class="row"><div class="body"><div class="label" data-i18n="theme.label">Вигляд</div></div><select id="theme" data-seg></select></div>
+      <div class="row"><div class="body"><div class="label" data-i18n="applang.label">Мова програми</div>
+        <div class="help" data-i18n="applang.help"></div></div><select id="lang"></select></div>
+    </section>
+
+    <div class="sec-title" data-hx="g.startup">Запуск</div>
+    <section>
+      <div class="row"><div class="body"><div class="label" data-i18n="login.label">Запускати при вході в систему</div></div>
+        <label class="toggle"><input type="checkbox" id="login"><span class="track"></span><span class="knob"></span></label></div>
+    </section>
+
+    <div class="sec-title" data-i18n="v4.perms">Доступи macOS</div>
+    <section id="perms"></section>
+
+    <div class="sec-title" data-hx="g.model">Розпізнавання голосів</div>
+    <section>
+      <div class="row blk" id="ft-diar-box">
+          <div class="label" data-i18n="v4.models">Хто говорить у зустрічі</div>
+          <div class="help" id="ft-diar-status" style="margin:2px 0 8px"></div>
+          <button class="ghost" id="ft-diar-install"></button>
+        </div>
+    </section>
+
+    <div class="sec-title" data-hx="g.thermal">Тепло Мака</div>
+    <section>
+      <div class="row"><div class="body"><div class="label"><span data-i18n="thermal.label">Берегти Мак від перегріву</span><span class="sub-k"> · <span data-i18n="v4.meetings">Зустрічі</span></span></div>
+          <div class="help" data-i18n="thermal.meetingScope"></div></div>
+          <label class="toggle"><input type="checkbox" id="mt-thermal-on"><span class="track"></span><span class="knob"></span></label></div>
+      <div class="row"><div class="body"><div class="label"><span data-i18n="thermal.label">Берегти Мак від перегріву</span><span class="sub-k"> · <span data-i18n="v4.files">Файли</span></span></div>
+          <div class="help" data-i18n="thermal.filesScope"></div></div>
+          <label class="toggle"><input type="checkbox" id="ft-thermal-on"><span class="track"></span><span class="knob"></span></label></div>
+      <div class="row" id="thermal-row"><div class="body"><div class="label" data-i18n="thermal.level">Коли робити паузу</div>
+          <div class="help" data-i18n="thermal.shared"></div></div><select id="thermal-mode"></select></div>
+    </section>
+
+    <div class="sec-title" data-hx="g.keep">Що зберігати</div>
+    <section>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="save.label">Зберігати записи диктовок</div>
+          <div class="help" data-i18n="save.help"></div></div>
+        <label class="toggle"><input type="checkbox" id="save"><span class="track"></span><span class="knob"></span></label>
+      </div>
+      <div class="row" id="keep-row">
+        <div class="body"><div class="label" data-i18n="keep.label">Лишати останні</div>
+          <div class="help" data-i18n="keep.help"></div></div>
+        <select id="keep" data-step></select>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="meeting.keep.label">Лишати записи зустрічей</div>
+          <div class="help" data-i18n="meeting.keep.help"></div></div>
+        <select id="mt-keep" data-step></select>
+      </div>
+    </section>
+
+    <div class="sec-title" data-hx="g.folders">Де лежать файли</div>
+    <section>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="v4.dictRec">Записи диктовок</div>
+          <div class="help" id="rec-path"></div></div>
+        <button class="ghost" id="open-folder" data-i18n="v4.show">Показати</button>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="v4.meetRec">Записи зустрічей</div>
+          <div class="help" id="mt-audio-path"></div></div>
+        <button class="ghost" id="mt-audio-open" data-i18n="v4.show">Показати</button>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="v4.texts">Тексти</div>
+          <div class="help" id="mt-path"></div></div>
+        <div class="ctl"><button class="ghost" id="mt-choose" data-i18n="ft.out.choose">Змінити…</button><button class="ghost" id="mt-reset" data-i18n="ft.out.reset">Типова</button><button class="ghost" id="mt-open" data-i18n="v4.show">Показати</button></div>
+      </div>
+      <div class="row">
+        <div class="body"><div class="label" data-i18n="v4.clear">Очистити старі записи</div>
+          <div class="help" data-i18n="v4.clear.help">Видаляє лише аудіозаписи диктовок і зустрічей. Тексти лишаються.</div></div>
+        <div class="ctl">
+          <select id="clear-days"><option value="30">30 днів</option><option value="90">90 днів</option><option value="365">365 днів</option></select>
+          <button class="ghost danger" id="clear-ask" data-i18n="v4.clear.btn">Очистити…</button>
+          <span class="confirm" id="clear-confirm"><span class="cap" id="clear-msg"></span><button class="danger" id="clear-yes" data-i18n="v4.clear.yes">Видалити</button><button class="ghost" id="clear-no" data-i18n="form.cancel">Скасувати</button></span>
+        </div>
+      </div>
+    </section>
+
+    <details class="adv" id="adv" style="margin-top:20px">
+      <summary><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg><span data-i18n="v4.adv">Розширені</span><em data-i18n="v4.adv.sub">перегрів, острів транскрипту</em></summary>
+      <section>
+        <div class="row"><div class="body"><div class="label" data-i18n="meeting.onTop.label">Острів завжди зверху</div>
+          <div class="help" data-i18n="meeting.onTop.help"></div></div>
+          <label class="toggle"><input type="checkbox" id="mt-ontop"><span class="track"></span><span class="knob"></span></label></div>
+        <div class="row"><div class="body"><div class="label" data-i18n="meeting.opacity.label">Прозорість острова</div>
+          <div class="help" data-i18n="meeting.opacity.help"></div></div>
+          <div class="rrow"><input type="range" id="mt-opacity" min="0" max="100" step="5"><span class="rval" id="mt-opacity-val"></span></div></div>
+        <div class="row">
+        <div class="body"><div class="label" data-i18n="dataset.label">Зберігати голоси для власного синтезу</div>
+          <div class="help" data-i18n="dataset.help"></div></div>
+        <label class="toggle"><input type="checkbox" id="dataset"><span class="track"></span><span class="knob"></span></label>
+      </div>
+        <div class="row" id="dataset-row">
+        <div class="body"><div class="label" data-i18n="dataset.folder">Тека датасету</div>
+          <div class="help" id="ds-path"></div></div>
+        <button class="ghost" id="open-dataset" data-i18n="v4.show">Показати</button>
+      </div>
+      </section>
+    </details>
+    <p class="foot cap">Писар · <a id="show-log" data-i18n="v4.log">Показати журнал</a> · <a id="redo-ob" data-i18n="v4.redoOb">Показати вступ</a></p>
+  </div>
+</div>
+
+<!-- ═════════ ОНБОРДИНГ ═════════ -->
+<div class="ob" id="ob1">
+  <div class="obc">
+    <img class="appimg" id="appicon2" alt="">
+    <h1 data-i18n="v4.ob1.t">Писар слухає — ви говорите</h1>
+    <p class="lead" data-i18n="v4.ob1.l">Щоб диктувати, потрібні два дозволи. Зустрічі — за бажанням.</p>
+    <section class="card" id="ob-perms"></section>
+  </div>
+  <footer class="obf"><button class="ghost btn" id="ob-skip" data-i18n="v4.skip">Пропустити</button><span class="sp"></span><div class="dots"><i class="on"></i><i></i><i></i></div><button class="pri primary btn" data-go="2" data-i18n="v4.next">Далі</button></footer>
+</div>
+<div class="ob" id="ob2">
+  <div class="obc">
+    <h1 data-i18n="v4.ob2.t">Один тап — і говори</h1>
+    <p class="lead" id="ob-hk-lead"></p>
+    <div class="kbig big"><span class="kt" data-i18n="v4.hk.key">клавіша</span><kbd id="ob-hk" style="min-width:60px;height:34px;font-size:15px"></kbd></div>
+    <div class="try"><span class="cap" data-i18n="v4.ob2.try">Спробуй тут</span><textarea id="ob-try" data-i18n-ph="v4.ob2.ph" placeholder="Текст з’явиться тут…"></textarea></div>
+    <button class="lnk" id="ob-change-hk" data-i18n="v4.ob2.change">Обрати іншу клавішу</button>
+  </div>
+  <footer class="obf"><button class="ghost btn" data-go="1" data-i18n="v4.back">Назад</button><span class="sp"></span><div class="dots"><i></i><i class="on"></i><i></i></div><button class="pri primary btn" data-go="3" data-i18n="v4.next">Далі</button></footer>
+</div>
+<div class="ob" id="ob3">
+  <div class="obc">
+    <h1 data-i18n="v4.ob3.t">Якою мовою диктуєте?</h1>
+    <p class="lead" data-i18n="v4.ob3.l">Решту мов можна додати пізніше, у налаштуваннях диктовки.</p>
+    <div class="lgrid" id="ob-langs"></div>
+  </div>
+  <footer class="obf"><button class="ghost btn" data-go="2" data-i18n="v4.back">Назад</button><span class="sp"></span><div class="dots"><i></i><i></i><i class="on"></i></div><button class="pri primary btn" id="ob-done" data-i18n="v4.start">Почати</button></footer>
+</div>
+
+</main>
+</div>
 
 <script>
 let STATE = /*__STATE__*/null;
-let view = "main";
+let view = "hist";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, txt) => {
@@ -744,6 +1376,17 @@ const el = (tag, cls, txt) => {
   if (txt !== undefined) n.textContent = txt;
   return n;
 };
+// Єдиний набір значків (16×16, штрих 1.5, round) — той самий, що в бічній панелі.
+const ICO = {
+  x: '<path d="M4 4l8 8M12 4l-8 8"/>', plus: '<path d="M8 3.5v9M3.5 8h9"/>', minus: '<path d="M3.5 8h9"/>',
+  back: '<path d="m10 3.5L5.5 8l4.5 4.5"/>', chev: '<path d="m6 3.5 4.5 4.5L6 12.5"/>',
+  trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M6.8 7v3.8M9.2 7v3.8"/>',
+};
+const ico = (k, sz) => '<svg class="ic" width="' + (sz || 16) + '" height="' + (sz || 16) + '" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICO[k] + '</svg>';
+// кнопка лише зі значком: підпис — у title й aria-label
+const iconBtn = (cls, k, label) => { const b = el("button", cls); b.type = "button"; b.innerHTML = ico(k); b.title = label; b.setAttribute("aria-label", label); return b; };
+// кнопка «значок + слово»
+const textIconBtn = (cls, k, label) => { const b = el("button", cls); b.type = "button"; b.innerHTML = ico(k) + "<span></span>"; b.lastChild.textContent = label; return b; };
 function send(action, value){
   const msg = (value === undefined) ? {action} : {action, value};
   window.webkit.messageHandlers.pysarBridge.postMessage(JSON.stringify(msg));
@@ -768,12 +1411,12 @@ function applyI18n(){
   // value so a live language switch updates them too.
   const keep = $("keep");
   if (keep) [...keep.options].forEach(o => {
-    o.textContent = o.value + " " + T("keep.unit", "recordings");
+    o.textContent = o.value + " " + T("keep.unit", "записів");
   });
   const theme = $("theme"), TH = {auto:"theme.auto", light:"theme.light", dark:"theme.dark"};
-  if (theme) [...theme.options].forEach(o => { o.textContent = T(TH[o.value]); });
+  if (theme) [...theme.options].forEach(o => { o.textContent = T(TH[o.value], {auto:"Автоматично", light:"Світла", dark:"Темна"}[o.value]); });
   const dm = $("dictmode"), DM = {batch:"dict.batch", streaming:"dict.streaming"};
-  if (dm) [...dm.options].forEach(o => { o.textContent = T(DM[o.value]); });
+  if (dm) [...dm.options].forEach(o => { o.textContent = T(DM[o.value], {batch:"Звичайний", streaming:"Пришвидшений (по реченнях)"}[o.value]); });
   const mtl = $("mt-lang");  // only the "inherit" option (value "") is localized
   if (mtl) [...mtl.options].forEach(o => {
     if (o.value === "") o.textContent = T("meeting.lang.inherit", "Same as dictation");
@@ -786,38 +1429,15 @@ function applyI18n(){
   const ftd = $("ft-diar"), FTD = {
     off: T("ft.diar.off", "Off"), split: T("ft.diar.split", "Split speakers"),
   };
+  const cd = $("clear-days");
+  if (cd) [...cd.options].forEach(o => { o.textContent = T("v4.clear.days", "{n} days").replace("{n}", o.value); });
   if (ftd) [...ftd.options].forEach(o => { o.textContent = FTD[o.value] ?? o.textContent; });
   if (mts) [...mts.options].forEach(o => { o.textContent = MTS[o.value] ?? o.textContent; });
-  const mtSrc = $("mt-prompt-src"), MTSRC = {
-    custom: T("meeting.promptSrc.custom", "Custom hint"),
-    profiles: T("meeting.promptSrc.profiles", "Dictation profiles"),
-  };
-  if (mtSrc) [...mtSrc.options].forEach(o => { o.textContent = MTSRC[o.value] ?? o.textContent; });
-  const mtPrompt = $("mt-prompt");
-  if (mtPrompt) mtPrompt.placeholder = T("meeting.prompt.ph", "");
+  const hSrc = $("hint-src");
+  if (hSrc) [...hSrc.options].forEach(o => { o.textContent = T(o.value === "own" ? "hint.src.own" : "hint.src.profiles", o.textContent); });
+  const hTxt = $("hint-text");
+  if (hTxt) hTxt.placeholder = T("hint.text.ph", "");
 }
-
-// ── Screen navigation ──────────────────────────────────────────────────────
-function show(name){
-  view = name;
-  $("screen-main").classList.toggle("on", name === "main");
-  $("screen-profiles").classList.toggle("on", name === "profiles");
-  $("screen-hotkeys").classList.toggle("on", name === "hotkeys");
-  $("screen-meeting").classList.toggle("on", name === "meeting");
-  $("screen-ft").classList.toggle("on", name === "ft");
-  $("screen-enhance").classList.toggle("on", name === "enhance");
-  window.scrollTo(0, 0);
-}
-$("go-profiles").addEventListener("click", () => show("profiles"));
-$("go-hotkeys").addEventListener("click", () => show("hotkeys"));
-$("go-meeting").addEventListener("click", () => show("meeting"));
-$("go-ft").addEventListener("click", () => show("ft"));
-$("go-enhance").addEventListener("click", () => show("enhance"));
-$("back").addEventListener("click", () => show("main"));
-$("back-hk").addEventListener("click", () => show("main"));
-$("back-mt").addEventListener("click", () => show("main"));
-$("back-ft").addEventListener("click", () => show("main"));
-$("back-enh").addEventListener("click", () => show("main"));
 
 // ── Static general controls (built once) ───────────────────────────────────
 (function(){
@@ -836,7 +1456,7 @@ $("back-enh").addEventListener("click", () => show("main"));
   const keep = $("keep");
   (STATE.keep_last_options || [5,10,20]).forEach(n => {
     const o = document.createElement("option");
-    o.textContent = n + " " + T("keep.unit", "recordings"); o.value = String(n);
+    o.textContent = n + " " + T("keep.unit", "записів"); o.value = String(n);
     if (n === STATE.keep_last) o.selected = true;
     keep.appendChild(o);
   });
@@ -970,9 +1590,9 @@ $("back-enh").addEventListener("click", () => show("main"));
   });
   mtKeep.addEventListener("change", () => send("set_meeting_keep", parseInt(mtKeep.value, 10)));
 
-  const mtHidden = $("mt-hidden");
-  mtHidden.checked = STATE.meeting_hidden === true;
-  mtHidden.addEventListener("change", () => send("set_meeting_hidden", mtHidden.checked));
+  const mtShow = $("mt-showwin");
+  mtShow.checked = STATE.meeting_hidden !== true;
+  mtShow.addEventListener("change", () => send("set_meeting_hidden", !mtShow.checked));
 
   const mtOpacity = $("mt-opacity");
   const mtOpacityVal = $("mt-opacity-val");
@@ -991,9 +1611,10 @@ $("back-enh").addEventListener("click", () => show("main"));
   // Transcript output folder — one setting, wired from both screens that write
   // there ("transcribe everything" and file transcription).
   for (const p of ["mt", "ft"]) {
-    $(p + "-open").addEventListener("click", () => send("open_transcripts_folder"));
-    $(p + "-choose").addEventListener("click", () => send("choose_transcripts_folder"));
-    $(p + "-reset").addEventListener("click", () => send("reset_transcripts_folder"));
+    const o = $(p + "-open"), c = $(p + "-choose"), r = $(p + "-reset");
+    if (o) o.addEventListener("click", () => send("open_transcripts_folder"));
+    if (c) c.addEventListener("click", () => send("choose_transcripts_folder"));
+    if (r) r.addEventListener("click", () => send("reset_transcripts_folder"));
   }
 
   // Meeting AUDIO folder (the WAV recordings) — deliberately separate from the
@@ -1097,7 +1718,7 @@ $("back-enh").addEventListener("click", () => show("main"));
   // Поріг ОДИН на застосунок, а вмикачів два — зустрічі й файли окремо. Тому
   // обидва списки редагують те саме значення й синхронізуються між собою: два
   // різні пороги на одному екрані читалися б як два різні сторожі.
-  const thSel = ["ft-thermal", "mt-thermal"].map($).filter(Boolean);
+  const thSel = ["thermal-mode"].map($).filter(Boolean);
   thSel.forEach(sel => {
     [["off",    T("thermal.off", "Off")],
      ["gentle", T("thermal.gentle", "Gentle — pause at 88°")],
@@ -1150,10 +1771,9 @@ $("back-enh").addEventListener("click", () => show("main"));
     // Поріг ховаємо, коли сторожа на цій ділянці вимкнено: ручка, яка ні на що
     // не впливає, — це те саме, за що прилітало 06.09 за два «розділення».
     [["mt", STATE.thermal_meeting !== false], ["ft", STATE.thermal_ft !== false]]
-      .forEach(([pfx, on]) => {
-        const box = $(pfx + "-thermal-on"); if (box) box.checked = on;
-        const row = $(pfx + "-thermal-row"); if (row) row.style.display = on ? "" : "none";
-      });
+      .forEach(([pfx, on]) => { const box = $(pfx + "-thermal-on"); if (box) box.checked = on; });
+    const thRow = $("thermal-row");
+    if (thRow) thRow.style.display = (STATE.thermal_meeting !== false || STATE.thermal_ft !== false) ? "" : "none";
     const spkRow = (pfx, on) => {
       const r = $(pfx + "-spk-row");
       if (r) r.style.display = on ? "" : "none";
@@ -1178,39 +1798,113 @@ $("back-enh").addEventListener("click", () => show("main"));
   };
   window.renderDiar();
 
-  const mtPrompt = $("mt-prompt");
-  mtPrompt.placeholder = T("meeting.prompt.ph", "");
-  mtPrompt.value = STATE.meeting_prompt || "";
-  mtPrompt.addEventListener("change", () => send("set_meeting_prompt", mtPrompt.value));
-  const mtMeterBox = $("mt-meter");
-  const mtBar = mtMeterBox.firstElementChild;
-  const mtCount = $("mt-count");
+  // ── Підказки для розпізнавання: ОДИН блок на зустрічі й файли ─────────────
+  // Бекенд тримає два набори ключів (meeting_prompt[_source], ft_prompt[_source]),
+  // але розв'язує їх однаково: непорожній власний текст виграє, інакше — профілі
+  // диктовки. Тому UI показує одне поле й пише в обидва набори. Міграція: старі
+  // ключі лише читаємо; нічого не переписуємо, доки людина сама не змінить.
+  const hintSrc = $("hint-src"), hintText = $("hint-text");
   const MT_BUDGET = STATE.token_budget || 224;
   const estMt = (t) => t ? Math.max(1, Math.round(t.length / 3)) : 0;
-  const refreshMtMeter = () => {
-    const used = estMt(mtPrompt.value || "");
-    mtBar.style.width = Math.min(100, used / MT_BUDGET * 100) + "%";
-    mtMeterBox.classList.toggle("over", used > MT_BUDGET);
-    mtCount.textContent = used + "/" + MT_BUDGET;
-  };
-  mtPrompt.addEventListener("input", refreshMtMeter);
-  refreshMtMeter();
-  const mtSrc = $("mt-prompt-src");
-  [["custom", T("meeting.promptSrc.custom", "Custom hint")],
-   ["profiles", T("meeting.promptSrc.profiles", "Dictation profiles")]].forEach(([val, label]) => {
-    const o = document.createElement("option");
-    o.value = val; o.textContent = label;
-    if (val === (STATE.meeting_prompt_source || "custom")) o.selected = true;
-    mtSrc.appendChild(o);
+  const legacy = (() => {
+    const mTxt = (STATE.meeting_prompt || "").trim(), fTxt = (STATE.ft_prompt || "").trim();
+    const mOwn = (STATE.meeting_prompt_source || "custom") === "custom" && !!mTxt;
+    const fOwn = (STATE.ft_prompt_source || "auto") === "custom" && !!fTxt;
+    return {own: mOwn || fOwn, text: mOwn ? mTxt : (fOwn ? fTxt : (mTxt || fTxt)),
+            other: (mOwn && fOwn && mTxt !== fTxt) ? fTxt : ""};
+  })();
+  hintText.placeholder = T("hint.text.ph", "");
+  hintText.value = legacy.text;
+  [["profiles", T("hint.src.profiles", "Як у профілі диктовки")], ["own", T("hint.src.own", "Свій опис")]].forEach(([val, label]) => {
+    const o = document.createElement("option"); o.value = val; o.textContent = label;
+    if (val === (legacy.own ? "own" : "profiles")) o.selected = true;
+    hintSrc.appendChild(o);
   });
-  const applyMtSrc = () => {
-    const custom = mtSrc.value === "custom";
-    mtPrompt.disabled = !custom;
-    mtPrompt.style.opacity = custom ? "1" : "0.5";
-    mtMeterBox.style.opacity = custom ? "1" : "0.5";
+  const hintMeter = $("hint-meter"), hintBar = hintMeter.firstElementChild, hintCount = $("hint-count");
+  const refreshHint = () => {
+    const used = estMt(hintText.value || ""), over = used > MT_BUDGET;
+    hintBar.style.width = Math.min(100, used / MT_BUDGET * 100) + "%";
+    hintMeter.classList.toggle("over", over);
+    hintCount.textContent = over ? T("hint.count.over", "Забагато: зайве розпізнавання не врахує")
+      : T("hint.count", "Заповнено {p}% · ще вміститься близько {w} слів")
+          .replace("{p}", Math.round(used / MT_BUDGET * 100))
+          .replace("{w}", Math.max(0, Math.floor((MT_BUDGET - used) * 3 / 7)));
   };
-  mtSrc.addEventListener("change", () => { send("set_meeting_prompt_source", mtSrc.value); applyMtSrc(); });
-  applyMtSrc();
+  // порожній власний опис = профілі (так і працює бекенд), тож у «custom» шлемо лише непорожнє
+  const commitHint = () => {
+    const own = hintSrc.value === "own", txt = (hintText.value || "").trim(), eff = own && !!txt;
+    send("set_meeting_prompt", txt); send("set_ft_prompt", txt);
+    send("set_meeting_prompt_source", eff ? "custom" : "profiles");
+    send("set_ft_prompt_source", eff ? "custom" : "auto");
+    STATE.meeting_prompt = txt; STATE.ft_prompt = txt;
+    if (legacy.other) {  // старий окремий текст файлів не губимо: кладемо до збережених описів
+      const name = T("hint.legacyName", "Раніше для файлів"), text = legacy.other; legacy.other = "";
+      STATE.saved_prompts = (STATE.saved_prompts || []).filter(p => p.name !== name);
+      STATE.saved_prompts.push({name, text}); send("save_prompt", {name, text}); rebuildBank();
+    }
+  };
+  const applyHintSrc = () => {
+    $("hint-own").style.display = hintSrc.value === "own" ? "" : "none";
+  };
+  hintText.addEventListener("input", () => { refreshHint(); });
+  hintText.addEventListener("change", commitHint);
+  hintSrc.addEventListener("change", () => { commitHint(); applyHintSrc(); });
+  refreshHint(); applyHintSrc();
+
+  // Збережені описи: один випадний список, «Зберегти як…» і значок «Видалити».
+  const bankSel = $("hint-bank"), bankDel = $("hint-del"), saveAs = $("hint-saveas");
+  const nameBar = $("hint-namebar"), nameIn = $("hint-name");
+  saveAs.textContent = T("hint.saveas", "Зберегти як…");
+  bankDel.innerHTML = ico("trash"); bankDel.title = T("hint.del", "Видалити збережений опис"); bankDel.setAttribute("aria-label", bankDel.title);
+  nameIn.placeholder = T("hint.name.ph", "Назва опису");
+  $("hint-save").textContent = T("hint.save", "Зберегти");
+  const cancelB = $("hint-cancel"); cancelB.innerHTML = ico("x"); cancelB.title = T("hint.cancel", "Скасувати"); cancelB.setAttribute("aria-label", cancelB.title);
+  function rebuildBank(){
+    const keep = bankSel.value;
+    bankSel.innerHTML = "";
+    const ph = document.createElement("option");
+    ph.value = ""; ph.textContent = T("hint.bank.ph", "Збережені описи…");
+    bankSel.appendChild(ph);
+    (STATE.saved_prompts || []).forEach(p => {
+      const o = document.createElement("option");
+      o.value = p.name; o.textContent = p.name; o.title = p.text;
+      if (p.name === keep) o.selected = true;
+      bankSel.appendChild(o);
+    });
+    bankDel.disabled = !bankSel.value;
+  }
+  rebuildBank();
+  bankSel.addEventListener("change", () => {
+    bankDel.disabled = !bankSel.value;
+    const p = (STATE.saved_prompts || []).find(x => x.name === bankSel.value);
+    if (!p) return;
+    hintText.value = p.text; refreshHint(); commitHint();
+  });
+  saveAs.addEventListener("click", () => {
+    if (!(hintText.value || "").trim()) { hintText.focus(); return; }
+    nameBar.style.display = ""; nameIn.value = bankSel.value || ""; nameIn.focus();
+  });
+  cancelB.addEventListener("click", () => { nameBar.style.display = "none"; });
+  const doSave = () => {
+    const text = (hintText.value || "").trim();
+    if (!text) return;
+    // без назви — беремо перші слова, щоб збереження лишалось в один клік
+    const name = (nameIn.value || "").trim() || text.split(/\s+/).slice(0, 4).join(" ").slice(0, 40);
+    STATE.saved_prompts = (STATE.saved_prompts || []).filter(p => p.name !== name);
+    STATE.saved_prompts.push({name, text});
+    send("save_prompt", {name, text});
+    bankSel.value = ""; rebuildBank(); bankSel.value = name; bankDel.disabled = false;
+    nameBar.style.display = "none";
+  };
+  $("hint-save").addEventListener("click", doSave);
+  nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSave(); } if (e.key === "Escape") nameBar.style.display = "none"; });
+  bankDel.addEventListener("click", () => {
+    const name = bankSel.value;
+    if (!name) return;
+    STATE.saved_prompts = (STATE.saved_prompts || []).filter(p => p.name !== name);
+    send("delete_prompt", name);
+    bankSel.value = ""; rebuildBank();
+  });
 
   // ── File-transcription controls (static part; live status → renderFt) ─────
   const ftLang = $("ft-lang");
@@ -1221,97 +1915,6 @@ $("back-enh").addEventListener("click", () => show("main"));
     ftLang.appendChild(o);
   });
   ftLang.addEventListener("change", () => send("set_ft_lang", ftLang.value));
-  const ftPrompt = $("ft-prompt");
-  ftPrompt.placeholder = T("ft.prompt.ph", "");
-  ftPrompt.value = STATE.ft_prompt || "";
-  ftPrompt.addEventListener("change", () => send("set_ft_prompt", ftPrompt.value));
-  const ftMeterBox = $("ft-meter");
-  const ftBar = ftMeterBox.firstElementChild;
-  const ftCount = $("ft-count");
-  const refreshFtMeter = () => {
-    const used = estMt(ftPrompt.value || "");
-    ftBar.style.width = Math.min(100, used / MT_BUDGET * 100) + "%";
-    ftMeterBox.classList.toggle("over", used > MT_BUDGET);
-    ftCount.textContent = used + "/" + MT_BUDGET;
-  };
-  ftPrompt.addEventListener("input", () => { refreshFtMeter(); renderFt(); });
-  refreshFtMeter();
-  const ftSrc = $("ft-prompt-src");
-  [["auto", T("ft.ctx.auto", "Auto — language profiles")],
-   ["custom", T("ft.ctx.custom", "Custom hint")]].forEach(([val, label]) => {
-    const o = document.createElement("option");
-    o.value = val; o.textContent = label;
-    if (val === (STATE.ft_prompt_source || "auto")) o.selected = true;
-    ftSrc.appendChild(o);
-  });
-  const applyFtSrc = () => {
-    const custom = ftSrc.value === "custom";
-    ftPrompt.disabled = !custom;
-    ftPrompt.style.opacity = custom ? "1" : "0.5";
-    ftMeterBox.style.opacity = custom ? "1" : "0.5";
-    $("ft-example").style.opacity = custom ? "1" : "0.5";
-  };
-  ftSrc.addEventListener("change", () => { send("set_ft_prompt_source", ftSrc.value); applyFtSrc(); renderFt(); });
-  applyFtSrc();
-
-  // ── Saved-prompt bank (shared by meeting + file screens). The bare
-  // meeting_prompt/ft_prompt fields kept losing hand-crafted hints on every
-  // overwrite, so presets live in STATE.saved_prompts and persist via Python.
-  const pbanks = [];
-  const rebuildPBanks = () => pbanks.forEach(fn => fn());
-  function wirePromptBank(prefix, promptEl, afterFill){
-    const sel = $(prefix + "-pbank"), nameEl = $(prefix + "-pname");
-    const saveBtn = $(prefix + "-psave"), delBtn = $(prefix + "-pdel");
-    nameEl.placeholder = T("pbank.name.ph", "preset name…");
-    saveBtn.textContent = T("pbank.save", "Save");
-    delBtn.textContent = "✕";
-    delBtn.title = T("pbank.delete", "Delete selected preset");
-    const rebuild = () => {
-      const keep = sel.value;
-      sel.innerHTML = "";
-      const ph = document.createElement("option");
-      ph.value = ""; ph.textContent = T("pbank.pick.ph", "Saved prompts…");
-      sel.appendChild(ph);
-      (STATE.saved_prompts || []).forEach(p => {
-        const o = document.createElement("option");
-        o.value = p.name; o.textContent = p.name; o.title = p.text;
-        if (p.name === keep) o.selected = true;
-        sel.appendChild(o);
-      });
-    };
-    pbanks.push(rebuild);
-    rebuild();
-    sel.addEventListener("change", () => {
-      const p = (STATE.saved_prompts || []).find(x => x.name === sel.value);
-      if (!p) return;
-      promptEl.value = p.text;
-      nameEl.value = p.name;
-      promptEl.dispatchEvent(new Event("change"));  // persist via set_*_prompt
-      if (afterFill) afterFill();
-    });
-    saveBtn.addEventListener("click", () => {
-      const text = (promptEl.value || "").trim();
-      if (!text) return;
-      // No typed name → derive one from the first words so saving stays 1-click.
-      const name = (nameEl.value || "").trim() ||
-        text.split(/\s+/).slice(0, 4).join(" ").slice(0, 40);
-      nameEl.value = name;
-      STATE.saved_prompts = (STATE.saved_prompts || []).filter(p => p.name !== name);
-      STATE.saved_prompts.push({name, text});
-      send("save_prompt", {name, text});
-      rebuildPBanks();
-      sel.value = name;
-    });
-    delBtn.addEventListener("click", () => {
-      const name = sel.value;
-      if (!name) return;
-      STATE.saved_prompts = (STATE.saved_prompts || []).filter(p => p.name !== name);
-      send("delete_prompt", name);
-      rebuildPBanks();
-    });
-  }
-  wirePromptBank("mt", mtPrompt, () => refreshMtMeter());
-  wirePromptBank("ft", ftPrompt, () => { refreshFtMeter(); renderFt(); });
   $("ft-pick").addEventListener("click", () => send("ft_pick_files"));
   $("ft-pause").addEventListener("click", () => send("ft_pause"));
   $("ft-cancel-all").addEventListener("click", () => send("ft_cancel_all"));
@@ -1368,7 +1971,7 @@ $("back-enh").addEventListener("click", () => show("main"));
 })();
 
 // ── Profiles (re-rendered on every state push) ─────────────────────────────
-const LANGS = {auto:"🔤 Auto (general)", uk:"Українська", en:"English", ru:"Русский", es:"Español",
+const LANGS = {auto:"Будь-яка мова", uk:"Українська", en:"English", ru:"Русский", es:"Español",
   de:"Deutsch", fr:"Français", it:"Italiano", pt:"Português", nl:"Nederlands",
   pl:"Polski", ja:"日本語", zh:"中文", ko:"한국어", tr:"Türkçe", th:"ไทย",
   vi:"Tiếng Việt", ar:"العربية"};
@@ -1415,7 +2018,7 @@ function renderProfiles(){
       rows.forEach(p => { if (isOn(lang, p.name)) used += est(p.prompt || ""); });
       bar.style.width = Math.min(100, used / BUDGET * 100) + "%";
       meter.classList.toggle("over", used > BUDGET);
-      count.textContent = used + "/" + BUDGET;
+      count.textContent = T("prof.used", "{u} з {b} слів-підказок").replace("{u}", used).replace("{b}", BUDGET);
     };
 
     rows.forEach(p => {
@@ -1453,7 +2056,7 @@ function renderProfiles(){
     });
 
     g.appendChild(sec);
-    const add = el("button", "addbtn ghost", T("prow.add", "+ Add profile"));
+    const add = textIconBtn("addbtn ghost", "plus", T("prow.add", "+ Add profile").replace(/^\+\s*/, ""));
     add.addEventListener("click", () => openForm(sec, null, lang, langOptions, null));
     g.appendChild(add);
     root.appendChild(g);
@@ -1461,17 +2064,38 @@ function renderProfiles(){
   });
 }
 
-// Inline add/edit form. `profile` null → create; else edit (original name lets a
-// rename happen server-side). Inserted after `anchorRow` (edit) or at end (add).
+// Profile editor = its own canvas (overlay over the Dictation view), opened from the
+// list. Visible: name, language, "how much to change". Everything else sits in a
+// collapsed "Додатково". `profile` null → create; else edit (original name lets a
+// rename happen server-side).
+function closeProfileCanvas(){ const c = $("pcanvas"); if (c) { c.hidden = true; c.innerHTML = ""; } }
 function openForm(sec, anchorRow, lang, langOptions, profile){
-  if (sec.parentElement.querySelector(".pform")) return;  // one open form per group
-  const f = el("div", "pform");
+  const cv = $("pcanvas"); if (!cv) return;
+  cv.innerHTML = ""; cv.hidden = false;
+  const H = (k) => (typeof HX === "function" ? HX(k) : k);
+  const f = el("div", "pform pcard");
+  const part = (title, hint) => {
+    const d = el("div", "ppart"); if (title) d.appendChild(el("div", "ptitle", title));
+    if (hint) d.appendChild(el("div", "phint", hint)); f.appendChild(d); return d;
+  };
+  const fld = (box, label) => { const l = el("label", null, label); box.appendChild(l); return l; };
+  const enh0 = profile && profile.enhance ? profile.enhance : null;
 
-  f.appendChild(el("label", null, T("form.name", "Name")));
+  // header: back + title
+  const hd = el("div", "pc-head");
+  const back = textIconBtn("pc-back", "back", H("pc.back"));
+  back.addEventListener("click", closeProfileCanvas);
+  hd.appendChild(back);
+  hd.appendChild(el("h1", null, profile ? profile.name : H("pc.new")));
+  cv.appendChild(hd);
+
+  // 1 — Основне: назва, мова
+  const p1 = part("");
+  const g2 = el("div", "pgrid");
+  const c1 = el("div"); fld(c1, T("form.name", "Name"));
   const name = el("input"); name.type = "text"; name.value = profile ? profile.name : "";
-  name.placeholder = T("form.namePh", "e.g. Розробка / код"); f.appendChild(name);
-
-  f.appendChild(el("label", null, T("form.lang", "Language")));
+  name.placeholder = T("form.namePh", "e.g. Розробка / код"); c1.appendChild(name);
+  const c2 = el("div"); fld(c2, T("form.lang", "Language"));
   const langSel = document.createElement("select");
   langOptions.forEach(code => {
     const o = document.createElement("option");
@@ -1479,36 +2103,85 @@ function openForm(sec, anchorRow, lang, langOptions, profile){
     if (code === (profile ? (profile.language || lang) : lang)) o.selected = true;
     langSel.appendChild(o);
   });
-  f.appendChild(langSel);
+  c2.appendChild(langSel); g2.appendChild(c1); g2.appendChild(c2); p1.appendChild(g2);
 
-  f.appendChild(el("label", null, T("form.prompt", "Prompt — one natural sentence that primes recognition")));
+  // 2 — Наскільки правити (порожньо = діють загальні налаштування)
+  const p3 = part("");
+  const lc = el("div"); fld(lc, H("pc.level"));
+  const lvl = document.createElement("select");
+  [["", H("pc.level.global")], ["punct", H("pc.level.punct")], ["clean", H("pc.level.clean")], ["rewrite", H("pc.level.rewrite")]].forEach(([v, t]) => {
+    const o = document.createElement("option"); o.value = v; o.textContent = t;
+    if (v === (enh0 ? enh0.level : "")) o.selected = true; lvl.appendChild(o);
+  });
+  lc.appendChild(lvl); p3.appendChild(lc);
+  p3.appendChild(el("div", "phint", H("pc.level.h")));
+
+  // 3 — Додатково (згорнуто)
+  const adv = document.createElement("details"); adv.className = "pc-adv";
+  const sm = document.createElement("summary"); sm.innerHTML = ico("chev") + "<span></span>"; sm.lastChild.textContent = H("pc.more"); adv.appendChild(sm);
+  const box = el("div", "penh"); adv.appendChild(box);
+  const tc = el("div"); fld(tc, H("pc.tone"));
+  const tone = document.createElement("select");
+  [["", H("pc.tone.none")], ["casual", H("pc.tone.casual")], ["business", H("pc.tone.business")], ["neutral", H("pc.tone.neutral")]].forEach(([v, t]) => {
+    const o = document.createElement("option"); o.value = v; o.textContent = t;
+    if (v === (enh0 ? enh0.tone || "" : "")) o.selected = true; tone.appendChild(o);
+  });
+  tc.appendChild(tone); box.appendChild(tc);
+  const lines = (v) => (v || []).join("\n");
+  const gl = el("div"); fld(gl, H("pc.gloss"));
+  const gloss = document.createElement("textarea"); gloss.rows = 3; gloss.value = lines(enh0 && enh0.glossary); gl.appendChild(gloss);
+  const bn = el("div"); fld(bn, H("pc.banned"));
+  const banned = document.createElement("textarea"); banned.rows = 2; banned.value = lines(enh0 && enh0.banned); bn.appendChild(banned);
+  box.appendChild(gl); box.appendChild(bn);
+  const exW = el("div"); fld(exW, H("pc.examples"));
+  const exRows = [];
+  const ex0 = (enh0 && enh0.examples) || [];
+  for (let i = 0; i < 3; i++) {
+    const r = el("div", "pgrid");
+    const a = document.createElement("textarea"); a.rows = 2; a.placeholder = H("pc.ex.in"); a.value = (ex0[i] || {}).in || "";
+    const b = document.createElement("textarea"); b.rows = 2; b.placeholder = H("pc.ex.out"); b.value = (ex0[i] || {}).out || "";
+    r.appendChild(a); r.appendChild(b); exW.appendChild(r); exRows.push([a, b]);
+  }
+  box.appendChild(exW);
+  const pr = el("div"); fld(pr, H("pc.prime")); pr.appendChild(el("div", "phint", H("pc.prime.h")));
   const ta = document.createElement("textarea");
-  ta.value = profile ? (profile.prompt || "") : ""; f.appendChild(ta);
-
-  const frow = el("div", "frow");
-  const estLbl = el("span", "est");
+  ta.value = profile ? (profile.prompt || "") : ""; pr.appendChild(ta);
+  const estLbl = el("div", "est");
   const upd = () => { estLbl.textContent = "≈ " + est(ta.value) + " " + T("form.tokens", "tokens"); };
-  ta.addEventListener("input", upd); upd();
+  ta.addEventListener("input", upd); upd(); pr.appendChild(estLbl);
+  box.appendChild(pr);
+  f.appendChild(adv);
+  if (enh0 && (enh0.tone || (enh0.glossary || []).length || (enh0.banned || []).length || ex0.length)) adv.open = true;
+
+  const frow = el("div", "frow pc-foot");
   const cancel = el("button", "ghost", T("form.cancel", "Cancel"));
-  cancel.addEventListener("click", () => f.remove());
+  cancel.addEventListener("click", closeProfileCanvas);
   const save = el("button", "primary", T("form.save", "Save"));
   save.addEventListener("click", () => {
+    const split = (t) => t.split("\n").map(x => x.trim()).filter(Boolean);
+    const gl_ = split(gloss.value), bn_ = split(banned.value);
+    const exs = exRows.map(([a, b]) => ({in: a.value.trim(), out: b.value.trim()})).filter(e => e.in && e.out);
+    const anyAdv = !!(tone.value || gl_.length || bn_.length || exs.length);
+    // the recognition sentence is optional in the UI; the store needs one → fall back to the glossary / the name
+    const prompt = ta.value.trim() || gl_.join(", ") || name.value.trim();
     const payload = {
       name: name.value.trim(), language: langSel.value,
-      prompt: ta.value.trim(), original: profile ? profile.name : "",
+      prompt: prompt, original: profile ? profile.name : "",
       originalLanguage: profile ? (profile.language || lang) : "",
+      enhance: (lvl.value || anyAdv) ? {
+        level: lvl.value || "clean", tone: tone.value, glossary: gl_, banned: bn_, examples: exs,
+      } : "off",
     };
-    if (!payload.name || !payload.prompt) { name.focus(); return; }
+    if (!payload.name) { name.focus(); return; }
+    closeProfileCanvas();
     send("save_profile", payload);  // Python persists then pushes fresh state
   });
-  frow.appendChild(estLbl); frow.appendChild(cancel); frow.appendChild(save);
-  f.appendChild(frow);
-
-  if (anchorRow) anchorRow.after(f); else sec.appendChild(f);
+  frow.appendChild(cancel); frow.appendChild(save);
+  const body = el("div", "pc-body"); body.appendChild(f); cv.appendChild(body); cv.appendChild(frow);
   name.focus();
 }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeProfileCanvas(); });
 
-// ── Profile sets (re-rendered on every state push) ─────────────────────────
 // A set is a named bundle of profiles activated all-at-once by ⌃⌥<digit> (the
 // digit = its 1-based position). The badge label comes from Python (set.label).
 function renderSets(){
@@ -1561,7 +2234,7 @@ function renderSets(){
 
   root.appendChild(sec);
   if (sets.length < max) {
-    const add = el("button", "addbtn ghost", T("set.add", "+ Add set"));
+    const add = textIconBtn("addbtn ghost", "plus", T("set.add", "+ Add set").replace(/^\+\s*/, ""));
     add.addEventListener("click", () => openSetForm(sec, null, null, null));
     root.appendChild(add);
   }
@@ -1674,7 +2347,7 @@ function renderSetShortcuts(){
     });
     row.appendChild(btn);
     if (s.assigned) {
-      const clr = el("button", "iconbtn ghost clearbtn", "✕");
+      const clr = iconBtn("ghost clearbtn", "x", T("langhk.clear", "Прибрати"));
       clr.title = T("sethk.reset", "Reset to default");
       clr.addEventListener("click", () => send("clear_hotkey", "set:" + i));
       row.appendChild(clr);
@@ -1685,32 +2358,58 @@ function renderSetShortcuts(){
 }
 
 // ── Hotkeys (re-rendered on every state push) ──────────────────────────────
+const flagCode = (a) => FLAGS[a] ? a : "auto";
+function flagImg(code, size){
+  const i = el("img", "flag"); i.width = size; i.height = size; i.alt = "";
+  i.src = FLAGS[code] || FLAGS.auto || "";
+  return i;
+}
+const plainLabel = (s) => String(s || "").replace(/^\S+\s+/, (m) => /[\p{L}\p{N}]/u.test(m) ? m : "");
+function hkRow(h){
+  const row = el("div", "ksrow");
+  const lab = el("span", "kslabel");
+  lab.appendChild(flagImg(flagCode(h.action), 20));
+  lab.appendChild(el("span", null, plainLabel(h.lang_label)));
+  row.appendChild(lab);
+  row.appendChild(el("kbd", h.assigned ? "" : "muted", h.assigned ? h.label : "—"));
+  const btn = el("button", "iconbtn ghost",
+    h.assigned ? T("langhk.change", "Change…") : T("langhk.assign", "Assign…"));
+  btn.addEventListener("click", () => {
+    btn.textContent = T("hotkey.press", "Press keys…");
+    send("capture_hotkey", h.action);
+  });
+  row.appendChild(btn);
+  if (h.assigned) {
+    const clr = iconBtn("ghost clearbtn", "x", T("langhk.clear", "Прибрати"));
+    clr.title = T("langhk.remove", "Remove shortcut");
+    clr.addEventListener("click", () => send("clear_hotkey", h.action));
+    row.appendChild(clr);
+  }
+  return row;
+}
 function renderHotkeys(){
-  const tog = $("hk-toggle");
-  if (tog) tog.textContent = STATE.hotkey_label || "Caps Lock";
+  const lbl = STATE.hotkey_label || "Caps Lock";
+  const tog = $("hk-toggle"); if (tog) tog.textContent = lbl;
+  const obk = $("ob-hk"); if (obk) obk.textContent = lbl;
+  const lead = $("ob-hk-lead");
+  if (lead) lead.textContent = T("v4.ob2.lead", "Натисни {k}, скажи фразу, натисни ще раз.").replace("{k}", lbl);
   const wrap = $("lang-hotkeys");
   if (!wrap) return;
+  const wasOpen = wrap.querySelector("details") && wrap.querySelector("details").open;
   wrap.innerHTML = "";
-  (STATE.lang_hotkeys || []).forEach(h => {
-    const row = el("div", "ksrow");
-    const kb = el("kbd", h.assigned ? "" : "muted", h.assigned ? h.label : "—");
-    row.appendChild(kb);
-    row.appendChild(el("span", "kslabel", h.lang_label));
-    const btn = el("button", "iconbtn ghost",
-      h.assigned ? T("langhk.change", "Change…") : T("langhk.assign", "Assign…"));
-    btn.addEventListener("click", () => {
-      btn.textContent = T("hotkey.press", "Press keys…");
-      send("capture_hotkey", h.action);
-    });
-    row.appendChild(btn);
-    if (h.assigned) {
-      const clr = el("button", "iconbtn ghost clearbtn", "✕");
-      clr.title = T("langhk.remove", "Remove shortcut");
-      clr.addEventListener("click", () => send("clear_hotkey", h.action));
-      row.appendChild(clr);
-    }
-    wrap.appendChild(row);
-  });
+  const all = STATE.lang_hotkeys || [];
+  const fav = all.filter(h => h.assigned), rest = all.filter(h => !h.assigned);
+  fav.forEach(h => wrap.appendChild(hkRow(h)));
+  if (rest.length) {
+    const d = el("details", "more");
+    d.open = !!wasOpen || fav.length === 0;
+    const sm = el("summary");
+    sm.appendChild(el("span", null, T("v4.moreLangs", "Ще {n} мов").replace("{n}", rest.length)));
+    sm.insertAdjacentHTML("beforeend", '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>');
+    d.appendChild(sm);
+    rest.forEach(h => d.appendChild(hkRow(h)));
+    wrap.appendChild(d);
+  }
 }
 
 // ── File transcription (re-rendered on every state push) ───────────────────
@@ -1727,18 +2426,13 @@ function renderFt(){
   } else {
     warn.style.display = "none";
   }
-  // The custom hint gates the pick button live — read the DOM, not STATE:
-  // the textarea only commits to Python on blur ("change").
-  const ftPromptEl = $("ft-prompt");
-  const needPrompt = $("ft-prompt-src").value === "custom" && !(ftPromptEl.value || "").trim();
   // Picking stays available while the queue runs — it appends instead of
   // replacing, which is the only way to add a file mid-run. Language and hint
   // are frozen for the run, so an appended file is read the same way.
   const pick = $("ft-pick");
-  pick.disabled = STATE.ft_ffmpeg_ok === false || needPrompt;
+  pick.disabled = STATE.ft_ffmpeg_ok === false;
   pick.textContent = active ? T("ft.pick.add", "Add to queue…")
                             : T("ft.pick.btn", "Choose files…");
-  $("ft-need").style.display = needPrompt ? "block" : "none";
 
   // Output folder (shared with the meeting screen — same setting, two places).
   for (const p of ["mt", "ft"]) {
@@ -1748,9 +2442,9 @@ function renderFt(){
     if (reset) reset.style.display = STATE.transcripts_dir_custom ? "" : "none";
   }
   $("ft-lang").disabled = active;
-  $("ft-prompt-src").disabled = active;
-  if (active) ftPromptEl.disabled = true;
-  else ftPromptEl.disabled = $("ft-prompt-src").value !== "custom";
+  // підказки на час роботи черги заморожені (одне налаштування для файлів і зустрічей)
+  $("hint-src").disabled = active; $("hint-text").disabled = active;
+  if ($("hint-src")._ui) $("hint-src")._ui.querySelectorAll("button").forEach(b => { b.disabled = active; });
 
   $("ft-queue-sec").style.display = q.state === "idle" ? "none" : "block";
   if (q.state === "idle") return;
@@ -1795,19 +2489,15 @@ function renderFt(){
   list.textContent = "";
   q.items.forEach(item => {
     const row = document.createElement("div");
-    row.className = "rrow";
-    row.style.cssText = "justify-content:space-between; align-items:center;" +
-      " padding:5px 0; border-bottom:1px solid var(--line)";
+    row.className = "qrow";
     const name = document.createElement("span");
+    name.className = "qn";
     name.textContent = item.name;
-    name.style.cssText = "overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" +
-      " flex:1; min-width:0; margin-right:10px";
     if (item.status === "skipped" || item.status === "cancelled") name.style.opacity = "0.5";
     row.appendChild(name);
 
     const stat = document.createElement("span");
-    stat.className = "help";
-    stat.style.whiteSpace = "nowrap";
+    stat.className = "qs";
     if (item.status === "pending") {
       stat.textContent = T("ft.item.pending", "queued");
     } else if (item.status === "running") {
@@ -1824,20 +2514,17 @@ function renderFt(){
       stat.appendChild(link);
     } else if (item.status === "error") {
       stat.textContent = item.error;
-      stat.style.color = "var(--danger)";
+      stat.style.color = "var(--red)";
     } else if (item.status === "skipped") {
       stat.textContent = T("ft.item.skipped", "skipped") + ": " + item.error;
-      stat.style.color = "var(--danger)";
+      stat.style.color = "var(--red)";
     } else {
       stat.textContent = T("ft.item.cancelled", "cancelled");
     }
     row.appendChild(stat);
 
     if (item.status === "pending" || item.status === "running") {
-      const x = document.createElement("button");
-      x.textContent = "✕";
-      x.title = T("ft.item.remove", "Remove from queue");
-      x.style.cssText = "margin-left:10px; padding:1px 7px";
+      const x = iconBtn("ghost clearbtn", "x", T("ft.item.remove", "Remove from queue"));
       x.dataset.ftAct = "ft_remove";
       x.dataset.ftId = item.id;
       row.appendChild(x);
@@ -1845,6 +2532,388 @@ function renderFt(){
     list.appendChild(row);
   });
 }
+
+// ═══ v4 window: navigation, history, permissions, onboarding, seg/step skins ═══
+const FLAGS = /*__FLAGS__*/{};
+const VIEW_ALIAS = {main: "sys", profiles: "dict", hotkeys: "dict", enhance: "dict",
+  meeting: "meet", ft: "meet"};
+function show(name){
+  name = VIEW_ALIAS[name] || name;
+  view = name;
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === "v-" + name));
+  document.querySelectorAll(".nav").forEach(b => b.classList.toggle("on", b.dataset.v === name));
+  document.querySelectorAll(".scroll").forEach(s => { s.scrollTop = 0; });
+}
+document.querySelectorAll(".nav").forEach(b => b.addEventListener("click", () => show(b.dataset.v)));
+function setCompact(on, save){
+  $("sb").classList.toggle("compact", on);
+  const lab = on ? T("v4.sb.expand", "Розгорнути панель") : T("v4.sb.collapse", "Згорнути панель");
+  const tg = $("sb-tog"); tg.title = lab; tg.setAttribute("aria-label", lab);
+  if (save) send("sb_compact", on);
+}
+function navTips(){
+  document.querySelectorAll(".nav").forEach(b => { const sp = b.querySelector("span"); if (sp) b.title = sp.textContent; });
+  setCompact($("sb").classList.contains("compact"), false);
+}
+$("sb-tog").addEventListener("click", () => setCompact(!$("sb").classList.contains("compact"), true));
+
+// toast replaces the old inline notice line (visible from every section)
+flash = function(msg){
+  let t = $("toast");
+  if (!t) {
+    t = el("div"); t.id = "toast";
+    t.style.cssText = "position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:50;" +
+      "background:var(--tx);color:var(--win);padding:8px 14px;border-radius:9px;font-size:12px;" +
+      "box-shadow:0 6px 20px rgba(0,0,0,.25);display:none;max-width:70vw";
+    document.body.appendChild(t);
+  }
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(flashTimer); flashTimer = setTimeout(() => { t.style.display = "none"; }, 3500);
+};
+
+const V4 = (function(){
+  const hist = {sel: null, kind: "all", q: ""};
+  let obStep = 0, obLang = null, obOpen = false, histSig = "", permSig = "";
+  const hsig = () => (STATE.history || []).map(h => h.id + ":" + (h.words || 0) + (h.live ? "L" : "") + ((h.turns || []).length) + (h.turns || []).map(t => (t.who || "") + (t.unk ? "?" : "")).join("")).join(",") + "|" + hist.q + "|" + hist.kind + "|" + hist.sel + "|" + STATE.ui_lang;
+
+  // ── seg / step skins over the real <select>s (ids and handlers unchanged) ──
+  function skin(){
+    document.querySelectorAll("select[data-seg]").forEach(sel => {
+      let box = sel._ui;
+      if (!box) {
+        box = el("div", "seg"); sel._ui = box; sel.style.display = "none";
+        sel.after(box);
+        box.addEventListener("click", (e) => {
+          const b = e.target.closest("button"); if (!b || sel.disabled) return;
+          sel.value = b.dataset.v; sel.dispatchEvent(new Event("change")); skin();
+        });
+      }
+      box.innerHTML = "";
+      [...sel.options].forEach(o => {
+        const b = el("button", o.value === sel.value ? "on" : "", o.textContent);
+        b.type = "button"; b.dataset.v = o.value; b.disabled = sel.disabled; box.appendChild(b);
+      });
+    });
+    document.querySelectorAll("select[data-step]").forEach(sel => {
+      let box = sel._ui;
+      if (!box) {
+        box = el("div", "step"); sel._ui = box; sel.style.display = "none";
+        const m = iconBtn("", "minus", T("step.less", "Менше")), p = iconBtn("", "plus", T("step.more", "Більше")), v = el("span");
+        m.type = p.type = "button"; box.append(m, v, p); sel.after(box);
+        const go = (d) => {
+          const i = Math.max(0, Math.min(sel.options.length - 1, sel.selectedIndex + d));
+          if (i === sel.selectedIndex) return;
+          sel.selectedIndex = i; sel.dispatchEvent(new Event("change")); skin();
+        };
+        m.addEventListener("click", () => go(-1)); p.addEventListener("click", () => go(1));
+      }
+      const o = sel.options[sel.selectedIndex];
+      box.querySelector("span").textContent = o ? o.textContent : "";
+    });
+  }
+
+  // ── history ────────────────────────────────────────────────────────────────
+  const HXD = {
+    uk: {live: "Йде запис", liveNote: "Йде запис — текст дописується просто зараз", voices: "Голоси",
+      unk: "Не розпізнано", assign: "Призначити голос", pick: "Чий це голос?", newv: "Новий голос", rename: "Натисни, щоб назвати голос",
+      orig: "Як було сказано (до покращення)", paste: "Вставити ще раз", pasteHint: "Текст у буфері. Натисни ⌃⌘V у потрібному полі.",
+      noText: "Текст цього запису не збережено — лишився тільки звук (старий запис).",
+      keepHead: "Зберігається", keepDict: "тексти диктовок (журнал, без автоочистки)", keepMeet: "тексти зустрічей і файлів",
+      keepAudio: "аудіо диктовок — останні {n}", keepAudioOff: "аудіо диктовок — не зберігається",
+      keepMeetAudio: "аудіо зустрічей — останні {n}", keepMeetAll: "аудіо зустрічей — усе", n: "диктовок", d: "днів"},
+    en: {live: "Recording", liveNote: "Recording — the text is being added right now", voices: "Voices",
+      unk: "Not recognised", assign: "Assign voice", pick: "Whose voice?", newv: "New voice", rename: "Click to name this voice",
+      orig: "As spoken (before enhancement)", paste: "Paste again", pasteHint: "Text is on the clipboard. Press ⌃⌘V in any field.",
+      noText: "The text of this entry was not kept — only the audio is left (older recording).",
+      keepHead: "Kept", keepDict: "dictation texts (journal, never auto-cleaned)", keepMeet: "meeting and file transcripts",
+      keepAudio: "dictation audio — last {n}", keepAudioOff: "dictation audio — not saved",
+      keepMeetAudio: "meeting audio — last {n}", keepMeetAll: "meeting audio — everything", n: "dictations", d: "days"},
+  };
+  Object.assign(HXD.uk, {"g.general": "Загальне", "g.startup": "Запуск", "g.model": "Розпізнавання голосів", "g.thermal": "Тепло Мака",
+    "g.keep": "Що зберігати", "g.folders": "Де лежать файли", "showwin": "Показувати вікно зустрічі",
+    "showwin.h": "Острів із текстом, що дописується. Вимкнено — запис іде тихо, текст видно лише в Історії."});
+  Object.assign(HXD.en, {"g.general": "General", "g.startup": "Startup", "g.model": "Speaker recognition", "g.thermal": "Heat: keep the Mac cool",
+    "g.keep": "What to keep", "g.folders": "Where files live", "showwin": "Show the meeting window",
+    "showwin.h": "The island with the text as it is written. Off — recording runs silently, the text shows only in History."});
+  Object.assign(HXD.uk, {"pc.basic": "Основне", "pc.prime": "Речення-підказка для розпізнавання", "pc.prime.h": "Необовʼязково. Одне природне речення з вашими словами — так Писар краще їх впізнає.",
+    "pc.enh": "Стиль покращення тексту", "pc.enh.h": "Як переписувати диктовку, коли вмикнене покращення. Без власного стилю діє загальний.",
+    "pc.enh.on": "Свій стиль для цього профілю", "pc.level": "Наскільки правити", "pc.level.punct": "Лише розділові знаки",
+    "pc.level.clean": "Прибрати слова-паразити", "pc.level.rewrite": "Переписати охайніше", "pc.tone": "Тон", "pc.tone.none": "Не задавати",
+    "pc.tone.casual": "Невимушений", "pc.tone.business": "Діловий", "pc.tone.neutral": "Нейтральний",
+    "pc.gloss": "Слова, які писати саме так (по одному в рядок)", "pc.banned": "Чого не писати (по одному в рядок)",
+    "pc.examples": "Приклади: було - стало (до трьох)", "pc.ex.in": "Було", "pc.ex.out": "Стало",
+    "pc.back": "Профілі", "pc.new": "Новий профіль", "pc.more": "Додатково", "pc.level.global": "Як у загальних налаштуваннях",
+    "pc.level.h": "Профіль може правити текст інакше, ніж решта. Хто нічого не вибирає, лишається на загальних налаштуваннях."});
+  Object.assign(HXD.en, {"pc.basic": "Basics", "pc.prime": "Hint sentence for recognition", "pc.prime.h": "Optional. One natural sentence with your words so Pysar recognises them better.",
+    "pc.enh": "Text enhancement style", "pc.enh.h": "How to rewrite the dictation when enhancement is on. Without a custom style the global one applies.",
+    "pc.enh.on": "Custom style for this profile", "pc.level": "How much to change", "pc.level.punct": "Punctuation only",
+    "pc.level.clean": "Remove filler words", "pc.level.rewrite": "Rewrite more neatly", "pc.tone": "Tone", "pc.tone.none": "Do not set",
+    "pc.tone.casual": "Casual", "pc.tone.business": "Business", "pc.tone.neutral": "Neutral",
+    "pc.gloss": "Words to spell exactly (one per line)", "pc.banned": "Never write (one per line)",
+    "pc.examples": "Examples: before - after (up to three)", "pc.ex.in": "Before", "pc.ex.out": "After",
+    "pc.back": "Profiles", "pc.new": "New profile", "pc.more": "More options", "pc.level.global": "Same as general settings",
+    "pc.level.h": "A profile can edit text differently from the rest. Leave it on the general setting if unsure."});
+  const HX = (k) => (HXD[STATE.ui_lang === "en" ? "en" : "uk"] || HXD.uk)[k] || HXD.uk[k] || k;
+  window.HX = HX;
+  function renderKeep(){
+    const k = $("h-keep"); if (!k) return;
+    const st = STATE.hist_stats || {dictations: 0, days: 0};
+    const parts = [HX("keepDict") + (st.dictations ? " — " + st.dictations + " " + HX("n") + ", " + st.days + " " + HX("d") : ""), HX("keepMeet"),
+      STATE.save_recordings ? HX("keepAudio").replace("{n}", STATE.keep_last) : HX("keepAudioOff"),
+      STATE.meeting_keep_last > 0 ? HX("keepMeetAudio").replace("{n}", STATE.meeting_keep_last) : HX("keepMeetAll")];
+    k.innerHTML = "<b>" + HX("keepHead") + ":</b> " + parts.join("; ") + ".";
+  }
+  setInterval(() => { if (!document.hidden && view === "hist") { try { send("hist_poll"); } catch(e) {} } }, 2000);
+  const ICON = {
+    dict: '<path d="M4 1.8h5l3 3V14H4z"/><path d="M6 8h4M6 10.6h4"/>',
+    meet: '<circle cx="6" cy="5.6" r="2.2"/><path d="M2 13c.4-2.4 2-3.6 4-3.6s3.6 1.2 4 3.6"/><path d="M10.4 3.6a2.1 2.1 0 0 1 0 4M12 9.6c1.2.6 1.8 1.6 2 3"/>',
+    file: '<path d="M4 1.8h5l3 3V14H4z"/><path d="M8.8 1.8v3.2H12"/>',
+  };
+  const svg = (k) => '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + ICON[k] + '</svg>';
+  const ttl = (h) => h.title || (h.kind === "meet"
+    ? T("v4.hist.meetTitle", "Зустріч") + " " + h.time : T("v4.hist.dictTitle", "Диктовка"));
+  const metaOf = (h) => {
+    const bits = [h.time];
+    if (h.kind === "dict") { if (h.dur) bits.push(h.dur + " " + T("v4.sec", "с")); }
+    else if (h.words) bits.push(h.words + " " + T("v4.words", "слів"));
+    return bits.join(" · ");
+  };
+  function dayLabel(iso){
+    const d = new Date(iso + "T12:00:00"), now = new Date();
+    const dd = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) -
+      new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+    if (dd === 0) return T("v4.today", "Сьогодні");
+    if (dd === 1) return T("v4.yesterday", "Вчора");
+    return d.toLocaleDateString(STATE.ui_lang === "en" ? "en-GB" : "uk-UA", {weekday: "short", day: "numeric", month: "long"});
+  }
+  function visible(){
+    const q = hist.q.trim().toLowerCase();
+    return (STATE.history || []).filter(h =>
+      (hist.kind === "all" || (hist.kind === "dict" ? h.kind === "dict" : h.kind !== "dict")) &&
+      (!q || (ttl(h) + " " + (h.text || "") + " " + (h.orig || "") + " " + (h.app || "")).toLowerCase().includes(q)));
+  }
+  function renderHist(){
+    const list = $("h-list"), det = $("h-detail");
+    if (!list) return;
+    histSig = ""; renderKeep();
+    const items = visible();
+    if (!items.find(h => h.id === hist.sel)) hist.sel = items.length ? items[0].id : null;
+    list.innerHTML = "";
+    if (!items.length) {
+      list.appendChild(el("div", "empty", (STATE.history || []).length
+        ? T("v4.hist.none", "Нічого не знайшли.")
+        : T("v4.hist.empty", "Тут з’являться твої диктовки й зустрічі.")));
+    }
+    let day = null;
+    items.forEach(h => {
+      if (h.day !== day) { day = h.day; list.appendChild(el("div", "dayh", dayLabel(h.day))); }
+      const b = el("button", "item" + (h.id === hist.sel ? " on" : "") + (h.live ? " live" : ""));
+      b.type = "button";
+      b.insertAdjacentHTML("beforeend", '<span class="ti">' + svg(h.kind) + '</span>');
+      const tx = el("span", "tx"); tx.appendChild(el("b", null, ttl(h)));
+      if (h.live) tx.insertAdjacentHTML("beforeend", '<span class="livebadge"><i></i>' + HX("live") + '</span>');
+      tx.appendChild(el("em", null, metaOf(h)));
+      b.appendChild(tx);
+      b.addEventListener("click", () => { hist.sel = h.id; renderHist(); });
+      list.appendChild(b);
+    });
+    det.innerHTML = "";
+    histSig = hsig();
+    const h = items.find(x => x.id === hist.sel);
+    if (!h) return;
+    const d = el("div", "det");
+    d.appendChild(el("div", "cap", dayLabel(h.day) + ", " + metaOf(h)));
+    if (h.kind !== "dict") d.appendChild(el("h2", "dt", ttl(h)));
+    if (h.live) d.insertAdjacentHTML("beforeend", '<div class="livebadge"><i></i>' + HX("liveNote") + '</div>');
+    if (h.kind === "dict" && (h.app || h.lang || (h.profiles || []).length)) {
+      const m = el("div", "meta");
+      if (h.app && h.app !== "?") m.appendChild(el("span", null, h.app));
+      if (h.lang) m.appendChild(el("span", null, h.lang.toUpperCase()));
+      (h.profiles || []).forEach(pn => m.appendChild(el("span", null, pn)));
+      d.appendChild(m);
+    }
+    if (h.turns && h.turns.length && (h.live || h.turns.some(t => t.who))) {
+      if ((h.voices || []).length) {
+        const vs = el("div", "meta");
+        vs.appendChild(el("span", null, HX("voices") + ": " + h.voices.length));
+        h.voices.forEach(v => vs.appendChild(el("span", null, v)));
+        d.appendChild(vs);
+      }
+      const tl = el("div", "turns"), idx = {};
+      const known = [];
+      h.turns.forEach(t => { if (!t.unk && t.raw && !known.some(k => k.raw === t.raw)) known.push({raw: t.raw, who: t.who}); });
+      const nextNew = () => { let n = 1; while (known.some(k => k.raw === "Голос " + n)) n++; return "Голос " + n; };
+      h.turns.forEach(t => {
+        const key = t.unk ? "" : t.raw;
+        if (key && !(key in idx)) idx[key] = Object.keys(idx).length % 4;
+        const r = el("div", "turn v" + (t.unk ? 0 : (idx[key] || 0)) + (t.unk ? " unk" : ""));
+        const w = el("div", "w");
+        if (t.unk) {
+          const mk = el("span", "vunk", HX("unk"));
+          const asg = el("button", "vasg", HX("assign")); asg.type = "button";
+          asg.addEventListener("click", () => {
+            const sel = el("select", "vsel");
+            sel.appendChild(new Option(HX("pick"), ""));
+            known.forEach(k => sel.appendChild(new Option(k.who, k.raw)));
+            sel.appendChild(new Option(HX("newv"), nextNew()));
+            sel.addEventListener("change", () => { if (sel.value) send("voice_assign", {id: h.id, i: t.i, raw: sel.value}); });
+            asg.replaceWith(sel); sel.focus();
+          });
+          w.append(mk, asg);
+        } else {
+          const nm = el("button", "vname", t.who || "—"); nm.type = "button"; nm.title = HX("rename");
+          nm.addEventListener("click", () => {
+            const inp = el("input", "vinp"); inp.value = t.who; inp.maxLength = 60;
+            let done = false;
+            const fin = (save) => {
+              if (done) return; done = true;
+              if (save && inp.value.trim() !== t.who) send("voice_rename", {id: h.id, raw: t.raw, name: inp.value.trim()});
+              else renderHist();
+            };
+            inp.addEventListener("keydown", (e) => { if (e.key === "Enter") fin(true); if (e.key === "Escape") fin(false); });
+            inp.addEventListener("blur", () => fin(true));
+            nm.replaceWith(inp); inp.focus(); inp.select();
+          });
+          w.appendChild(nm);
+        }
+        if (t.t) w.appendChild(el("em", null, t.t));
+        r.appendChild(w); r.appendChild(el("div", "x", t.text)); tl.appendChild(r);
+      });
+      d.appendChild(tl);
+    } else {
+      d.appendChild(el("p", "body", h.text || T("v4.hist.noText", HX("noText"))));
+    }
+    if (h.orig) { d.appendChild(el("div", "lbl", HX("orig"))); d.appendChild(el("div", "orig", h.orig)); }
+    const acts = el("div", "acts");
+    const add = (txt, cls, act) => {
+      const b = el("button", cls, txt); b.type = "button";
+      b.addEventListener("click", () => send(act, h.id)); acts.appendChild(b);
+    };
+    if (h.can_text) { add(T("v4.hist.open", "Відкрити текст"), "primary", "hist_open"); add(T("v4.hist.copy", "Скопіювати"), "", "hist_copy"); }
+    if (h.can_paste) { add(HX("paste"), "primary", "hist_paste"); add(T("v4.hist.copy", "Скопіювати"), "", "hist_copy_text"); }
+    if (!h.can_paste) add(T("v4.hist.reveal", "Показати у Finder"), "", "hist_reveal");
+    d.appendChild(acts); det.appendChild(d);
+  }
+  function selectHist(id){
+    if (!id) return;
+    hist.kind = "all"; hist.q = ""; hist.sel = id;
+    const q = $("h-q"); if (q) q.value = "";
+    $("h-kind").querySelectorAll("button").forEach(x => x.classList.toggle("on", x.dataset.k === "all"));
+    renderHist();
+  }
+  function renderHistIfChanged(){ const g = hsig(); if (g !== histSig) { renderHist(); } }
+  $("h-q").addEventListener("input", (e) => { hist.q = e.target.value; renderHist(); });
+  $("h-kind").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    hist.kind = b.dataset.k;
+    $("h-kind").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    renderHist();
+  });
+
+  // ── permissions (system section + onboarding step 1) ───────────────────────
+  const PERMS = [
+    ["mic", "v4.perm.mic", "Мікрофон", "v4.perm.mic.s", "Щоб чути вас"],
+    ["kbd", "v4.perm.kbd", "Керування клавіатурою", "v4.perm.kbd.s", "Щоб ловити гарячу клавішу й вставляти текст"],
+    ["screen", "v4.perm.screen", "Запис екрана й звуку", "v4.perm.screen.s", "Щоб записувати звук зустрічей"],
+  ];
+  function permRows(root, onboarding){
+    root.innerHTML = "";
+    const P = STATE.perms || {};
+    PERMS.forEach(([k, lk, ld, sk, sd]) => {
+      const row = el("div", "row"), lab = el("div", "lab");
+      lab.appendChild(el("span", null, T(lk, ld))); lab.appendChild(el("span", "sub", T(sk, sd)));
+      const ctl = el("div", "ctl");
+      if (P[k] === true) {
+        ctl.insertAdjacentHTML("beforeend", '<span class="st ok"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.4 3 3 6-6.6"/></svg>' + T("v4.perm.ok", "Дозволено") + '</span>');
+      } else {
+        if (!onboarding) ctl.appendChild(el("span", "st no", T("v4.perm.need", "Потрібно")));
+        const b = el("button", null, onboarding ? T("v4.perm.allow", "Дозволити") : T("v4.perm.open", "Відкрити налаштування"));
+        b.type = "button"; b.className = "ghost"; b.addEventListener("click", () => send("perm_request", k)); ctl.appendChild(b);
+      }
+      row.append(lab, ctl); root.appendChild(row);
+    });
+  }
+
+  // ── onboarding ─────────────────────────────────────────────────────────────
+  const OB_LANGS = ["uk", "en", "ru", "de", "pl", "es", "fr", "auto"];
+  function obShow(step){
+    obStep = step;
+    try { send("ob_step", obOpen ? step : 0); } catch(e) {}
+    ["ob1", "ob2", "ob3"].forEach((id, i) => $(id).classList.toggle("on", obOpen && i + 1 === step));
+  }
+  window.pysarOnbTry = function(t){
+    const f = $("ob-try"); if (!f) return;
+    f.value = (f.value ? f.value + " " : "") + t; f.focus();
+  };
+  function obClose(){
+    obOpen = false; obShow(0);
+  }
+  function renderOb(){
+    const g = $("ob-langs"); g.innerHTML = "";
+    const names = {};
+    (STATE.lang_hotkeys || []).forEach(h => { names[h.action] = plainLabel(h.lang_label); });
+    const cur = obLang || STATE.current_lang || "uk";
+    OB_LANGS.forEach(code => {
+      const b = el("button", "lt" + (code === cur ? " on" : "")); b.type = "button";
+      b.appendChild(flagImg(flagCode(code), 24));
+      b.appendChild(el("span", null, names[code] || (STATE.t && STATE.t["lang." + code]) || code.toUpperCase()));
+      b.addEventListener("click", () => { obLang = code; renderOb(); });
+      g.appendChild(b);
+    });
+    permRows($("ob-perms"), true);
+  }
+  document.querySelectorAll(".ob [data-go]").forEach(b =>
+    b.addEventListener("click", () => obShow(Number(b.dataset.go))));
+  $("ob-skip").addEventListener("click", () => { send("ob_finish", {skip: true}); obClose(); });
+  $("ob-done").addEventListener("click", () => { send("ob_finish", {lang: obLang || null}); obClose(); });
+  $("ob-change-hk").addEventListener("click", () => {
+    $("ob-hk").textContent = T("hotkey.press", "Press keys…");
+    send("capture_hotkey", "__toggle__");
+  });
+
+  // ── clear-older (two-step, never auto) ────────────────────────────────────
+  $("clear-ask").addEventListener("click", () => {
+    const d = $("clear-days").value;
+    $("clear-msg").textContent = T("v4.clear.msg", "Старші за {n} дн.?").replace("{n}", d);
+    $("clear-confirm").classList.add("on"); $("clear-ask").style.display = "none"; $("clear-days").style.display = "none";
+  });
+  const clearDone = () => {
+    $("clear-confirm").classList.remove("on"); $("clear-ask").style.display = ""; $("clear-days").style.display = "";
+  };
+  $("clear-no").addEventListener("click", clearDone);
+  $("clear-yes").addEventListener("click", () => { send("clear_older", parseInt($("clear-days").value, 10)); clearDone(); });
+  $("show-log").addEventListener("click", () => send("show_log"));
+  $("redo-ob").addEventListener("click", () => { obOpen = true; renderOb(); obShow(1); });
+
+  function icons(){
+    const u = STATE.app_icon || "";
+    ["appicon", "appicon2"].forEach(i => { const n = $(i); if (n && u) n.src = u; });
+  }
+  function placeholders(){
+    document.querySelectorAll("[data-i18n-ph]").forEach(n => {
+      const v = STATE.t && STATE.t[n.getAttribute("data-i18n-ph")]; if (v) n.placeholder = v;
+    });
+  }
+  function afterApply(){
+    document.querySelectorAll("[data-hx]").forEach(n => { n.textContent = HX(n.dataset.hx); });
+    const sw = $("mt-showwin"); if (sw) sw.checked = STATE.meeting_hidden !== true;
+    skin(); renderHistIfChanged(); icons(); placeholders(); navTips();
+    const ps = JSON.stringify(STATE.perms || {}) + STATE.ui_lang;
+    if (ps !== permSig) { permSig = ps; permRows($("perms"), false); }
+    if (obOpen) renderOb();
+    if (!obOpen && STATE.onboarding_show && !V4._seen) { V4._seen = true; obOpen = true; renderOb(); obShow(1); }
+  }
+  function init(){
+    const rd = window.renderDiar;
+    if (rd) window.renderDiar = function(){ rd(); skin(); };
+    afterApply();
+    if (STATE.sb_compact) $("sb").classList.add("compact");
+    navTips();
+    show(STATE.open_screen || "hist");
+    if (STATE.open_hist) selectHist(STATE.open_hist);
+  }
+  return {init, afterApply, sync: skin, selectHist, _seen: false};
+})();
 
 // ── State push from Python (no reload → keeps the current screen) ──────────
 window.pysarApply = function(s){
@@ -1860,16 +2929,19 @@ window.pysarApply = function(s){
   if (s.import_conflict && window._showImportConflict) window._showImportConflict(s.import_conflict);
   if (s.import_done && window._closeImportPanel) window._closeImportPanel();
   if (s.open_screen) show(s.open_screen);
+  if (s.open_hist) V4.selectHist(s.open_hist);
   if (s.notice) flash(s.notice);
+  V4.afterApply();
 };
 
 applyAccent();
 applyI18n();
 renderProfiles();
 renderSets();
+renderSetShortcuts();
 renderHotkeys();
 renderFt();
-if (STATE.open_screen) show(STATE.open_screen);
+V4.init();
 </script>
 </body>
 </html>"""
@@ -1974,43 +3046,53 @@ class SettingsWindow:
     them out from under the running window.
     """
 
-    _WIDTH = 460
-    _HEIGHT = 680
-    _MIN_W = 420
-    _MIN_H = 460
+    _WIDTH = 1160
+    _HEIGHT = 780
+    _MIN_W = 860
+    _MIN_H = 580
 
     def __init__(self, state_provider: Callable[[], dict], handlers: dict[str, Callable]):
         self._state_provider = state_provider
-        self._handlers = handlers
+        self._extras = _Extras(self)
+        # Window-owned handlers first; the app's own win on any name clash.
+        self._handlers = {**self._extras.handlers(), **handlers}
         self._window = None
         self._webview = None
         self._bridge = None
         self._loaded = False
 
-    def _state(self) -> dict:
+    def _state(self, fresh: bool = False) -> dict:
         state = self._state_provider()
         accent = _accent_hex()
         if accent:
             state["accent"] = accent
+        with contextlib.suppress(Exception):
+            self._extras.extend_state(state, fresh=fresh)
         return state
 
-    def show(self, screen: str | None = None) -> None:
+    def show(self, screen: str | None = None, hist_id: str | None = None) -> None:
         """Build (first call) or re-show the window. Must run on the main thread.
 
         `screen` optionally jumps straight to a drill-in screen ("profiles",
-        "hotkeys", "meeting", "enhance") instead of landing on the root — e.g.
+        "hotkeys", "meeting", "enhance", "ft" — all map onto the four sections)
+        instead of landing on the first one — e.g.
         "Edit in Settings…" from the profile submenu should open on Profiles,
         not wherever the window happened to be left."""
         first = self._window is None
         if first:
             self._build()
-            state = self._state()
+            state = self._state(fresh=True)
             if screen:
                 state["open_screen"] = screen
+            if hist_id:
+                state["open_hist"] = hist_id
             self._webview.loadHTMLString_baseURL_(build_html(state), None)
             self._loaded = True
         elif screen:
-            self.refresh(extra={"open_screen": screen})
+            extra = {"open_screen": screen}
+            if hist_id:
+                extra["open_hist"] = hist_id
+            self.refresh(extra=extra, fresh=bool(hist_id))
         else:
             self.refresh()
 
@@ -2022,11 +3104,24 @@ class SettingsWindow:
         _install_main_menu()  # replace the stale menu bar of the previously-active app
         _apply_dock_icon()
         NSApp().activateIgnoringOtherApps_(True)
-        if first:
+        if first and not getattr(self, "_restored", False):
             self._window.center()
         with contextlib.suppress(Exception):
             self.apply_theme(self._state_provider().get("ui_theme", "auto"))
         self._window.makeKeyAndOrderFront_(None)
+
+    def show_history(self, path: str | None = None) -> None:
+        """Відкрити вікно на Історії й розгорнути картку цього транскрипту
+        (шлях до .md). Без шляху чи якщо файлу нема в списку — просто Історія."""
+        hid = None
+        if path:
+            with contextlib.suppress(Exception):
+                want = Path(path).resolve()
+                for k, v in cached_history(force=True)[1].items():
+                    if v.resolve() == want:
+                        hid = k
+                        break
+        self.show("hist", hist_id=hid)
 
     def apply_theme(self, theme: str) -> None:
         """Force the window (and its WKWebView, which inherits the appearance →
@@ -2040,14 +3135,16 @@ class SettingsWindow:
             ap = NSAppearance.appearanceNamed_(name) if name else None
             self._window.setAppearance_(ap)
 
-    def refresh(self, notice: str | None = None, extra: dict | None = None) -> None:
+    def refresh(
+        self, notice: str | None = None, extra: dict | None = None, fresh: bool = False
+    ) -> None:
         """Push fresh state into the open page (after an edit/delete/import), so
         the front-end re-renders without a reload — the current screen is kept.
         `extra` merges transient one-shot fields (e.g. import_conflict) into the
         pushed state without persisting them anywhere."""
         if not self._loaded or self._webview is None:
             return
-        state = self._state()
+        state = self._state(fresh=fresh)
         if notice:
             state["notice"] = notice
         if extra:
@@ -2064,6 +3161,7 @@ class SettingsWindow:
             NSWindow,
             NSWindowCollectionBehaviorFullScreenNone,
             NSWindowStyleMaskClosable,
+            NSWindowStyleMaskFullSizeContentView,
             NSWindowStyleMaskMiniaturizable,
             NSWindowStyleMaskResizable,
             NSWindowStyleMaskTitled,
@@ -2086,7 +3184,14 @@ class SettingsWindow:
         config = WKWebViewConfiguration.alloc().init()
         config.userContentController().addScriptMessageHandler_name_(self._bridge, "pysarBridge")
 
-        frame = NSMakeRect(0, 0, self._WIDTH, self._HEIGHT)
+        w, h = self._WIDTH, self._HEIGHT
+        with contextlib.suppress(Exception):
+            from AppKit import NSScreen
+
+            vf = NSScreen.mainScreen().visibleFrame()
+            w = max(self._MIN_W, min(w, int(vf.size.width * 0.92)))
+            h = max(self._MIN_H, min(h, int(vf.size.height * 0.92)))
+        frame = NSMakeRect(0, 0, w, h)
         self._webview = WKWebView.alloc().initWithFrame_configuration_(frame, config)
         with contextlib.suppress(Exception):
             self._webview.setValue_forKey_(False, "drawsBackground")
@@ -2096,6 +3201,7 @@ class SettingsWindow:
             | NSWindowStyleMaskClosable
             | NSWindowStyleMaskMiniaturizable
             | NSWindowStyleMaskResizable
+            | NSWindowStyleMaskFullSizeContentView
         )
         win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             frame, style, NSBackingStoreBuffered, False
@@ -2103,6 +3209,12 @@ class SettingsWindow:
         win.setTitle_("Pysar — Settings")
         win.setContentView_(self._webview)
         win.setReleasedWhenClosed_(False)  # we reuse it; don't let AppKit free it
+        with contextlib.suppress(Exception):
+            # Traffic lights float over the sidebar (v4 look): transparent titlebar,
+            # no title text, drag from any empty background.
+            win.setTitlebarAppearsTransparent_(True)
+            win.setTitleVisibility_(1)  # NSWindowTitleHidden
+            win.setMovableByWindowBackground_(True)
         win.setDelegate_(self._bridge)
         with contextlib.suppress(Exception):
             win.setMinSize_(NSMakeSize(self._MIN_W, self._MIN_H))
@@ -2112,6 +3224,11 @@ class SettingsWindow:
             # panel has no reason to go fullscreen.
             win.setCollectionBehavior_(NSWindowCollectionBehaviorFullScreenNone)
         self._window = win
+        self._restored = False
+        with contextlib.suppress(Exception):
+            # remember size and position between launches (NSWindow autosave)
+            self._restored = bool(win.setFrameUsingName_("PysarSettingsWindow"))
+            win.setFrameAutosaveName_("PysarSettingsWindow")
 
 
 def _make_bridge_class():

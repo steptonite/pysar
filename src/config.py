@@ -195,7 +195,7 @@ MODE_LABELS = {
     "auto": "🔤 Auto (detect)",
     "ru": "💩 Русский",
     "en": "🇬🇧 English",
-    "translate": "🌐 → English (from any)",
+    "translate": "🌐 Переклад англійською (з будь-якої)",
     "uk": "🇺🇦 Українська",
     "es": "🇪🇸 Español",
     "de": "🇩🇪 Deutsch",
@@ -312,7 +312,44 @@ MODE_ICONS = {
 }
 IDLE_ICON_FALLBACK = "🎙"
 
+# Menu-bar state glyphs (04.12.2026): emoji in the status bar are banned; each
+# state title maps to a template PNG in backend/status_icons (18 pt @1x/@2x).
+STATUS_ICON_FILES = {
+    "🔴": "recording",
+    "⏳": "busy",
+    "✨": "enhance",
+    "⚠️": "error",
+    "⚠": "error",
+    "🎧": "meeting",
+    "🎙": "mic",
+}
+STATUS_ICON_DEFAULT = "mic"
+
+# Click on the menu-bar icon opens a WKWebView popover (backend/tray_popover.html)
+# instead of the rumps menu. False — or env PYSAR_TRAY_POPOVER=0, or no WebKit /
+# no html — keeps the classic menu untouched (04.12.2026).
+TRAY_POPOVER = True  # v4 tray on (04.12.2026); the rumps menu stays behind False / env PYSAR_TRAY_POPOVER=0
+
 DEFAULT_MODE = "uk"
+
+# ── Dictation pill (04.12.2026) ──────────────────────────────────────────────
+# "Paste the last dictation again" — a global combo, kept here so it can be moved
+# without touching the listener. ⌃⌘V (keycode 9 = V); no clash with the ⌃⌥ language
+# and profile-set combos.
+PASTE_LAST_HOTKEY = {"keycode": 9, "mods": ["control", "command"]}
+# Check the focused field before/after ⌘V and report an honest "not inserted".
+# Off-switch if it ever mis-reports in some app.
+PASTE_VERIFY_AX = True
+# Anti-stuck Caps Lock: a take that runs this long is stopped on its own (minutes).
+DICTATION_AUTOSTOP_MIN = 10
+# Bars frozen for longer than this while recording → "can't hear the mic".
+MIC_SILENT_AFTER_SEC = 2.0
+# RMS below this counts as "no signal" (≈ -68 dB: a muted/dead mic; a live room mic
+# sits above it). Float32 full scale = 1.
+MIC_SILENT_RMS = 0.0004
+# How long "Cancelled · Undo" and the "Inserted" pill stay on screen (seconds).
+CANCEL_UNDO_SEC = 5.0
+INSERTED_PILL_SEC = 2.0
 
 # ── Behavior ─────────────────────────────────────────────────────────────────
 MIN_RECORDING_SEC = 0.3  # shorter recordings are ignored (guards against accidental taps)
@@ -324,3 +361,10 @@ CLIPBOARD_RESTORE_DELAY = 0.4  # delay before restoring the clipboard after Cmd+
 OLLAMA_URL = "http://127.0.0.1:11434"
 OLLAMA_TIMEOUT = 60  # seconds — a 4B model on 8 GB needs headroom on long dictations
 ENHANCE_KEEP_ALIVE = "5m"  # short: RAM is shared with KobzarAI, don't pin the model
+
+# --- Enhance (LLM post-processing) per-profile style, 04.12.2026 ---
+ENHANCE_LEVELS = ("punct", "clean", "rewrite")  # increasing freedom for the LLM
+# gemma3:1b measured: rewrite breaks negations / leaks prompts. Models below
+# this size are capped at ENHANCE_SMALL_MODEL_MAX_LEVEL whatever the profile says.
+ENHANCE_SMALL_MODEL_B = 3.0
+ENHANCE_SMALL_MODEL_MAX_LEVEL = "clean"

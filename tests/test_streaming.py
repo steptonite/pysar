@@ -38,6 +38,12 @@ class _FakeTray:
     def show_hud(self, *a, **k):
         pass
 
+    def show_pill(self, *a, **k):
+        pass
+
+    def disarm_escape(self, *a, **k):
+        pass
+
     def hide_hud(self, *a, **k):
         pass
 

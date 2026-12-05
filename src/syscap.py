@@ -341,6 +341,34 @@ class SystemAudioRecorder:
         # recorded the silence too. So track sound, not delivery.
         self._first_buffer_monotonic = 0.0
         self._last_sound_monotonic = 0.0
+        # Рівні для острова й трею (04.12.2026): (значення 0..1, момент), по джерелах.
+        self._level_state: dict[int, tuple[float, float]] = {0: (0.0, 0.0), 1: (0.0, 0.0)}
+
+    @staticmethod
+    def _rms_to_level(mono) -> float:
+        """RMS блоку → 0..1 за децибельною шкалою (−60 дБ → 0, 0 дБ → 1)."""
+        try:
+            if mono.size == 0:
+                return 0.0
+            x = mono.astype(np.float32, copy=False)
+            rms = float(np.sqrt(np.mean(x * x)))
+        except Exception:
+            return 0.0
+        if rms <= 1e-6:
+            return 0.0
+        db = 20.0 * float(np.log10(rms))
+        return max(0.0, min(1.0, (db + 60.0) / 60.0))
+
+    def levels(self) -> dict[str, float]:
+        """Поточні рівні {"sys": 0..1, "mic": 0..1}. Лише читає два числа на джерело;
+        значення згасає за ~0.5 с, якщо буферів нема (тиша чи зупинений потік)."""
+        now = time.monotonic()
+        out = {}
+        for key, name in ((0, "sys"), (1, "mic")):
+            v, t = self._level_state.get(key, (0.0, 0.0))
+            age = now - t if t else 99.0
+            out[name] = v * max(0.0, 1.0 - age / 0.5)
+        return out
 
     def heard_sound(self) -> bool:
         """True once a system buffer has carried a non-zero sample. Lets a caller
@@ -674,6 +702,13 @@ class SystemAudioRecorder:
         # buffers, so the watchdog can tell a stall from a legitimate pause.
         if heartbeat:
             self._last_audio_monotonic = time.monotonic()
+        # Рівень для індикаторів: дешево (один RMS на буфер), без блокувань.
+        with contextlib.suppress(Exception):
+            now = time.monotonic()
+            new = self._rms_to_level(mono)
+            old, t = self._level_state.get(source, (0.0, 0.0))
+            decayed = old * max(0.0, 1.0 - (now - t) / 0.5) if t else 0.0
+            self._level_state[source] = (max(new, decayed * 0.8), now)
         if source == 0:
             # Sound heartbeat, system source only: the mic floor is never exactly
             # zero, so mic buffers would mask a dead system tap (bug 26.08.2026).

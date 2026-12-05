@@ -120,16 +120,18 @@ def island_with_stop():
     w._window.orderOut_(None)
 
 
-def test_stop_button_sits_in_the_top_strip(island_with_stop):
-    """Inside the island, fully on-screen, and within the draggable strip — not
-    over the transcript text."""
-    from pysar.backend.transcript_window import _STRIP_H
+def test_stop_button_is_a_round_red_button_fully_inside(island_with_stop):
+    """Round (diameter = _STOP_D), fully on-screen, inside the island (it lives in
+    the capsule/footer now, not in the old top strip)."""
+    from pysar.backend.transcript_window import _STOP_D
 
     win = island_with_stop
     frame, bounds = win._stop_button.frame(), win._content.bounds()
+    assert frame.size.width == frame.size.height == _STOP_D
+    assert frame.origin.x >= 0 and frame.origin.y >= 0
     assert frame.origin.x + frame.size.width <= bounds.size.width
     assert frame.origin.y + frame.size.height <= bounds.size.height
-    assert frame.origin.y >= bounds.size.height - _STRIP_H - 2
+    assert win._stop_button.layer().cornerRadius() == _STOP_D / 2.0
 
 
 def test_stop_button_stays_pinned_on_resize(island_with_stop):
@@ -148,12 +150,13 @@ def test_stop_button_stays_pinned_on_resize(island_with_stop):
 
 def test_click_fires_once_and_shows_the_drain(island_with_stop):
     """The click paints "stopping" immediately (the drain can take a minute) and
-    a second click during the drain must not start a second stop."""
+    a second click during the drain must not start a second stop. The caption is
+    the tooltip now — the button is a bare glyph."""
     win = island_with_stop
     win._stop_target.stopClicked_(win._stop_button)
     assert win._calls == [1]
     assert win._stopping is True
-    assert win._stop_button.attributedTitle().string() == "Зупиняю…"
+    assert win._stop_button.toolTip() == "Зупиняю…"
     assert win._stop_button.isEnabled() is False
 
     win._stop_target.stopClicked_(win._stop_button)
@@ -166,49 +169,56 @@ def test_reopening_resets_the_caption(island_with_stop):
     win = island_with_stop
     win.set_stopping(True)
     win._apply_stop_state()
-    win._stopping = False  # what show() does before ordering the panel front
+    win._stopping = False
+    win._phase = "live"  # what show() does before ordering the panel front
     win._apply_stop_state()
-    assert win._stop_button.attributedTitle().string() == "Зупинити"
+    assert win._stop_button.toolTip() == "Зупинити"
     assert win._stop_button.isEnabled() is True
 
 
-def test_no_button_without_a_callback():
-    """A window built without on_stop (any non-meeting use) keeps the bare island."""
+def test_stop_ignored_without_a_callback():
+    """A window built without on_stop (any non-meeting use): the round button
+    exists in the layout but a click does nothing."""
     from pysar.backend.transcript_window import TranscriptWindow
 
     w = TranscriptWindow()
     w._build()
     try:
-        assert w._stop_button is None
+        w._stop_target.stopClicked_(w._stop_button)
+        assert w._stopping is False
     finally:
         w._window.orderOut_(None)
 
 
 # ── how the button looks (18.08.2026: "працює, але по дизайну не дуже") ───────
-def test_button_is_a_capsule_with_an_edge_and_a_glyph(island_with_stop):
-    """A flat grey slab read as a placeholder. It is a capsule now: radius = half
-    the height, a hairline refraction edge, and a stop glyph before the caption."""
-    from pysar.backend.transcript_window import _STOP_H
+def test_button_is_round_with_a_glyph(island_with_stop):
+    """A round red stop: radius = half the diameter, solid fill (no edge), glyph."""
+    from pysar.backend.transcript_window import _STOP_D
 
     btn = island_with_stop._stop_button
     layer = btn.layer()
-    assert btn.frame().size.height == _STOP_H
-    assert layer.cornerRadius() == _STOP_H / 2.0
-    assert layer.borderWidth() == 1.0
+    assert btn.frame().size.height == _STOP_D
+    assert layer.cornerRadius() == _STOP_D / 2.0
+    assert layer.borderWidth() == 0.0
     assert btn.image() is not None  # SF Symbol "stop.fill"
 
 
 def test_hover_lifts_the_fill_and_leaving_puts_it_back(island_with_stop):
-    """Nothing happened under the cursor before — the chip looked inert."""
-    from Quartz import CGColorGetAlpha
+    """Nothing happened under the cursor before — the button looked inert. The red
+    lightens on hover (RGB, alpha stays solid) and returns on leave."""
+    from AppKit import NSColor
+    from Quartz import CGColorGetComponents
+
+    def red(btn):
+        return CGColorGetComponents(btn.layer().backgroundColor())[1]  # green channel
 
     btn = island_with_stop._stop_button
-    idle = CGColorGetAlpha(btn.layer().backgroundColor())
+    idle = red(btn)
     btn.mouseEntered_(None)
-    hovered = CGColorGetAlpha(btn.layer().backgroundColor())
+    hovered = red(btn)
     btn.mouseExited_(None)
     assert hovered > idle
-    assert CGColorGetAlpha(btn.layer().backgroundColor()) == idle
+    assert red(btn) == idle
 
 
 def test_draining_button_does_not_light_up_under_the_cursor(island_with_stop):

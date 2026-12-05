@@ -149,7 +149,7 @@ def enhance(
     style_prompt: str,
     model: str,
     url: str = OLLAMA_URL,
-    example: tuple[str, str] | None = None,
+    example: tuple[str, str] | list[tuple[str, str]] | None = None,
     anchor_hint: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Style-transform *text* per *style_prompt*. Returns (text, error).
@@ -168,8 +168,10 @@ def enhance(
     # were addressed to them, even with the system-side guard in place.
     messages = [{"role": "system", "content": f"{style_prompt}\n\n{_TOOL_GUARD}"}]
     if example:
-        messages.append({"role": "user", "content": _wrap_input(example[0], anchor_hint)})
-        messages.append({"role": "assistant", "content": example[1]})
+        pairs = [example] if isinstance(example, tuple) else list(example)
+        for ex_in, ex_out in pairs:
+            messages.append({"role": "user", "content": _wrap_input(ex_in, anchor_hint)})
+            messages.append({"role": "assistant", "content": ex_out})
     messages.append({"role": "user", "content": _wrap_input(text, anchor_hint)})
     payload = {
         "model": model,
@@ -213,3 +215,12 @@ def preload(model: str, url: str = OLLAMA_URL) -> None:
             json={"model": model, "prompt": "", "keep_alive": ENHANCE_KEEP_ALIVE},
             timeout=120,
         )
+
+
+def leak_sources(style_prompt: str, example=None) -> list[str]:
+    """Texts whose n-grams must not surface in the model output (guard input)."""
+    src = [style_prompt, _TOOL_GUARD, _ANCHOR]
+    if example:
+        for ex_in, ex_out in [example] if isinstance(example, tuple) else example:
+            src += [ex_in, ex_out]
+    return src

@@ -119,6 +119,17 @@ class AudioRecorder:
         # The rate the mic actually opened at — 48 kHz normally, SAMPLE_RATE if
         # the device refused it (then there is nothing to decimate).
         self._rate = CAPTURE_RATE
+        # Last block's RMS (0..1), written by the capture thread, read by the pill.
+        # A plain float assignment is atomic in CPython — no lock on the hot path.
+        self._level = 0.0
+
+    def level(self) -> float:
+        """RMS of the most recent audio block, 0.0 when not recording. Cheap: it is
+        computed from the block the capture loop already holds."""
+        return self._level if self.is_recording() else 0.0
+
+    def is_recording(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
 
     def set_device(self, name: str | None) -> None:
         """Change the input device. Takes effect on the next recording."""
@@ -150,6 +161,7 @@ class AudioRecorder:
         that couldn't be recovered, so the app can surface a visible status."""
         self._frames = []
         self._raw_frames = []
+        self._level = 0.0
         self._downsampler.reset()
         self._stop_event.clear()
         self._started_at = time.time()
@@ -193,6 +205,20 @@ class AudioRecorder:
 
         if duration < MIN_RECORDING_SEC:
             print(f"⚠️ Recording too short: {duration:.2f}s")
+            return None
+        return self._to_wav()
+
+    def cancel(self) -> bytes | None:
+        """Esc: stop capturing and hand back what was recorded WITHOUT flushing the
+        streaming tail into the worker. The caller keeps the audio for a few seconds
+        so "Undo" can still recognize it. None when under 0.5 s (silently dropped)."""
+        duration = time.time() - self._started_at
+        self._on_segment = None  # no tail flush into the transcriber
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+        self._level = 0.0
+        if duration < 0.5:
             return None
         return self._to_wav()
 
@@ -259,6 +285,7 @@ class AudioRecorder:
                 if chunk is None or chunk.size == 0:
                     continue
                 mono = np.mean(chunk, axis=1)  # (frames, channels) → (frames,), stays float32
+                self._level = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
                 # The dataset copy is taken here, before anything touches the
                 # audio: full band, original level, exactly what the mic gave us.
                 if self._dataset:
